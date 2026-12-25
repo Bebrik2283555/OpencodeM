@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
+import com.opencode.AppLog
 import com.opencode.BuildConfig
 import com.opencode.tr
 import kotlinx.coroutines.Dispatchers
@@ -93,6 +94,7 @@ class Updater(private val context: Context, var repo: String = "Bebrik2283555/Op
                 status = UpdateStatus.UpToDate
             }
         } catch (e: Exception) {
+            AppLog.w("UPDATER", "check failed: ${e.message}")
             status = UpdateStatus.Error(e.message ?: e.toString())
         }
     }
@@ -150,6 +152,7 @@ class Updater(private val context: Context, var repo: String = "Bebrik2283555/Op
             status = UpdateStatus.ReadyToInstall(available.version, apkFile)
             install(apkFile)
         } catch (e: Exception) {
+            AppLog.e("UPDATER", "downloadAndInstall failed", e)
             apkFile.delete()
             status = UpdateStatus.Error(e.message ?: e.toString())
         }

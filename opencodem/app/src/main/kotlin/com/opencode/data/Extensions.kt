@@ -21,20 +21,20 @@ class Extensions(private val context: Context, private val brain: Brain) {
             finally { dir.parentFile!!.deleteRecursively() }
         } else value.trim().removePrefix("npm:")
         require(ref.isNotBlank() && !ref.contains('\n')) { "Invalid plugin package" }
-        val config = brain.readConfig()
-        val plugins = config.optJSONArray("plugins") ?: JSONArray()
-        if ((0 until plugins.length()).none { plugins.optString(it) == ref }) plugins.put(ref)
-        config.put("plugins", plugins)
-        brain.saveConfig(config.toString(2))
+        brain.editConfig { config ->
+            val plugins = config.optJSONArray("plugins") ?: JSONArray()
+            if ((0 until plugins.length()).none { plugins.optString(it) == ref }) plugins.put(ref)
+            config.put("plugins", plugins)
+        }
     }
 
     suspend fun removePlugin(ref: String) {
-        val config = brain.readConfig()
-        val list = config.optJSONArray("plugins") ?: JSONArray()
-        config.put("plugins", JSONArray((0 until list.length()).map { list.get(it) }.filter {
-            if (it is JSONObject) it.str("package") != ref else it != ref
-        }))
-        brain.saveConfig(config.toString(2))
+        brain.editConfig { config ->
+            val list = config.optJSONArray("plugins") ?: JSONArray()
+            config.put("plugins", JSONArray((0 until list.length()).map { list.get(it) }.filter {
+                if (it is JSONObject) it.str("package") != ref else it != ref
+            }))
+        }
     }
 
     suspend fun skills(url: String): Int {

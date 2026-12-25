@@ -112,7 +112,7 @@ Any chat can be saved to a file in opencode's own transfer format and loaded bac
 | Path | What it is |
 |---|---|
 | `app/` | the Android app: Kotlin and Compose, Material 3 |
-| `engine/build-engine.sh` | opencode 2.2.5 from source, on the official Bun for Android |
+| `engine/build-engine.sh` | opencode 2.6.7 from source, on the official Bun for Android |
 | `engine/build-loader.sh` | musl's loader from Alpine and the wrapper for Claude Code |
 | `engine/build-linux.sh` | proot (Termux's fork) and the wrapper for Alpine |
 | `engine/build-llama.sh` | llama.cpp's server, in two builds picked by the phone's processor |

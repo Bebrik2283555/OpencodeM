@@ -37,3 +37,10 @@ fun unpack(input: InputStream, root: File, maxBytes: Long = 256L * 1024 * 1024):
     }
     return files
 }
+
+internal fun skillFolder(root: File, name: String): File {
+    val folder = File(root, name)
+    require(name.isNotBlank() && name != "." && name != ".." && folder.canonicalFile.parentFile == root.canonicalFile &&
+        !java.nio.file.Files.isSymbolicLink(folder.toPath())) { "Invalid skill folder" }
+    return folder
+}

@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.view.KeyEvent
+import android.view.KeyCharacterMap
 import android.webkit.WebViewClient
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -65,7 +67,28 @@ private fun TerminalView(session: TerminalSession, modifier: Modifier) {
     var ready by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
     AndroidView(modifier = modifier, factory = {
-        WebView(context).apply {
+        object : WebView(context) {
+            // Android input text sends virtual key pairs. WebView may deliver them again
+            // through its IME path. Keep real keyboards and composing IMEs in xterm.
+            override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =
+                virtualText(event) || super.dispatchKeyEventPreIme(event)
+
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+                virtualText(event) || super.dispatchKeyEvent(event)
+
+            private fun virtualText(event: KeyEvent): Boolean {
+                if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD &&
+                    !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed &&
+                    event.action in KeyEvent.ACTION_DOWN..KeyEvent.ACTION_UP) {
+                    val code = event.unicodeChar
+                    if (code >= 32 && code != 127 && Character.isValidCodePoint(code)) {
+                        if (event.action == KeyEvent.ACTION_DOWN) session.write(String(Character.toChars(code)))
+                        return true
+                    }
+                }
+                return false
+            }
+        }.apply {
             settings.javaScriptEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false

@@ -6,6 +6,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import com.opencode.AppLog
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -14,7 +15,14 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
+import com.opencode.data.catalogModels
+import com.opencode.data.customProviderIds
+import com.opencode.data.disabledProviderIds
+import com.opencode.data.removeProviderReferences
 import com.opencode.data.Ask
+import com.opencode.data.CustomModelConfig
+import com.opencode.data.CustomProviderData
 import com.opencode.data.Integration
 import com.opencode.data.Message
 import com.opencode.data.Model
@@ -26,12 +34,15 @@ import com.opencode.data.staleActivity
 import com.opencode.data.jsonOf
 import com.opencode.data.objects
 import com.opencode.data.str
+import com.opencode.data.strings
 import com.opencode.engine.Api
 import com.opencode.engine.tailOf
 import com.opencode.engine.ClaudeCode
 import com.opencode.engine.Engine
 import com.opencode.engine.Linux
 import com.opencode.engine.EngineService
+import com.opencode.engine.PhoneOverlayManager
+import com.opencode.engine.OpencodeAccessibilityService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -108,21 +119,14 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         private set
     var customProviders by mutableStateOf<Set<String>>(emptySet())
         private set
-    private var providerConfig: JSONObject? = null
-    private val modelOrder = mutableMapOf<String, List<String>>()
-    private val knownModels = mutableMapOf<String, Model>()
-    fun configModels(provider: String): List<Model> {
-        val models = providerConfig?.optJSONObject(provider)?.optJSONObject("models") ?: return emptyList()
-        return models.keys().asSequence().map { key ->
-            val ref = "$provider/$key"
-            val existing = knownModels[ref]
-            val m = models.optJSONObject(key) ?: JSONObject()
-            existing?.copy(enabled = !m.optBoolean("disabled")) ?: Model(
-                key, provider, m.str("name") ?: key, emptyList(), false, 0, null, null, 0, !m.optBoolean("disabled")
-            )
-        }.toList()
-    }
-    var open by mutableStateOf<String?>(null)
+    private val configLock = Mutex()
+    private val cacheLock = Mutex()
+    private val reloadLock = Mutex()
+    private var configRevision = 0L
+    private var reloadPending = false
+    private val providerChanges = Channel<Unit>(Channel.CONFLATED)
+    private var catalogRefresh: Job? = null
+    var open by mutableStateOf<String?>(prefs.launcherChat())
         private set
     var messages by mutableStateOf<List<Message>>(emptyList())
         private set
@@ -132,15 +136,18 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         private set
     val queue = mutableStateMapOf<String, List<JSONObject>>()
     private val lastActivity = mutableMapOf<String, Long>()
+    private var sessionsVersion = 0L
     private val sessionsLock = Mutex()
     private val activityLock = Mutex()
     private val asksLock = Mutex()
     private val providersLock = Mutex()
     private val queueLock = Mutex()
     private val prefsLock = Mutex()
-    private var catalogLoaded = false
     private var listener: Job? = null
     private var bootJob: Job? = null
+    private var engineGeneration = 0
+    var restarting by mutableStateOf(false)
+        private set
     val downloads = mutableStateMapOf<String, Float>()
     private val downloadJobs = mutableMapOf<String, Job>()
     private var localRefresh: Job? = null
@@ -179,9 +186,10 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     val formAnswers = mutableMapOf<String, JSONObject>()
     /** Errors from actions (sending, connecting), shown once. */
     var notice by mutableStateOf<String?>(null)
+    /** Brief bottom confirmation message (snackbar), shown once. */
+    var toast by mutableStateOf<String?>(null)
 
     val screens = mutableStateListOf<String>()
-    var shared by mutableStateOf<Pair<String, List<String>>?>(null)
     private val drafts = mutableMapOf<String, com.opencode.data.Draft>()
     val editors = mutableMapOf<String, com.opencode.data.Editor>()
     fun draft(id: String? = open) = drafts.getOrPut(id ?: "new") {
@@ -201,32 +209,56 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     private val live = mutableStateListOf<Live>()
     private val livePending = LinkedHashMap<LiveKey, String>()
     private var liveFlush: Job? = null
+    private val history = HistoryCache<List<Message>>(viewModelScope)
+    var historyLoading by mutableStateOf(false)
+        private set
     private var refetchMessages: Job? = null
     private var refetchSessions: Job? = null
 
     init {
+        AppLog.i("BOOT", "Brain.init open=$open startupChat=${prefs.startupChat} lastSession=${prefs.lastSession} model=${prefs.model} phoneControl=${prefs.phoneControl} alpineRoot=${prefs.alpineRoot} perm=${prefs.permissionMode}")
         bootJob = viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                runCatching { JSONArray(sessionsCache.readText()).objects().map { Session.from(it) } }.getOrNull()
-            }?.let { sessions = it }
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val cached = JSONArray(modelsCache.readText()).objects().map { Model.from(it) }
-                    for (m in cached) knownModels[m.ref] = m
-                    val config = readConfig()
-                    val disabledPol = config.optJSONArray("policies")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
-                        .orEmpty().filter { it.str("action") == "provider.use" && it.str("effect") == "deny" }
-                        .mapNotNull { it.str("resource") }.toSet()
-                    disabledProviders = disabledPol
-                    val provs = config.optJSONObject("providers")
-                    cached.map { m ->
-                        val pDis = m.provider in disabledPol
-                        val mDis = provs?.optJSONObject(m.provider)?.optJSONObject("models")?.optJSONObject(m.id)?.optBoolean("disabled") == true
-                        m.copy(enabled = !pDis && !mDis)
-                    }
-                }.getOrNull()
-            }?.let { models = it }
+                runCatching { JSONArray(sessionsCache.readText()).objects().map { Session.from(it) } }
+                    .onFailure { if (sessionsCache.exists()) AppLog.w("BOOT", "Failed to read sessionsCache", it) }
+                    .getOrNull()
+            }?.let {
+                sessions = it
+                AppLog.d("BOOT", "Loaded sessionsCache count=${it.size}")
+            }
+            runCatching {
+                val cached = withContext(Dispatchers.IO) {
+                    if (modelsCache.exists()) JSONArray(modelsCache.readText()).objects().map { Model.from(it) }
+                    else emptyList()
+                }
+                val config = readConfig()
+                disabledProviders = config.disabledProviderIds()
+                val providers = config.optJSONObject("providers") ?: JSONObject()
+                customProviders = providers.customProviderIds()
+                models = catalogModels(cached, null, null, providers, cached.map { it.provider }.toSet(), disabledProviders)
+            }.onFailure { AppLog.w("BOOT", "Failed to read modelsCache", it) }
             boot()
+        }
+        viewModelScope.launch {
+            for (change in providerChanges) {
+                delay(150)
+                providerChanges.tryReceive()
+                val revision = configRevision
+                try {
+                    reloadEngine()
+                    if (revision == configRevision) {
+                        reloadPending = false
+                        refreshAll()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (revision == configRevision) {
+                        reloadPending = false
+                        notice = tr("Настройки сохранены, движок не обновился. ", "Settings saved, engine reload failed. ") + e.message
+                    }
+                }
+            }
         }
         viewModelScope.launch {
             delay(6000)
@@ -255,26 +287,35 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
 
 
     private suspend fun boot() {
+        history.clear()
+        val tBoot = SystemClock.elapsedRealtime()
+        AppLog.i("BOOT", "boot() start: open=$open startupChat=${prefs.startupChat} lastSession=${prefs.lastSession} sessions=${sessions.size} msgs=${messages.size} phoneControl=${prefs.phoneControl}")
         engineStopped = false
         engineError = null
         withContext(Dispatchers.IO) {
             // leftovers from the removed Margy account/sync feature
             File(ctx.filesDir, "margy.token").delete()
             File(ctx.filesDir, "sync.json").delete()
+            val protected = savedAttachments()
             val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000
             for (dir in listOf(File(ctx.cacheDir, "attachments"), File(ctx.cacheDir, "camera"), File(engine.home, ".cache/phone-screens"))) {
-                dir.listFiles().orEmpty().filter { it.isFile && it.lastModified() < cutoff }.forEach { it.delete() }
+                dir.listFiles().orEmpty().filter { it.isFile && it.lastModified() < cutoff && it.absolutePath !in protected }.forEach { it.delete() }
             }
         }
         // the local server goes first: opencode is told its address when it starts
         localError = try { local.start(prefs.localContext, 0); null }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { e.message ?: e.toString() }
+        catch (e: Exception) {
+            AppLog.w("BOOT", "local.start failed: ${e.message}", e)
+            e.message ?: e.toString()
+        }
         try {
             engine.start()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            PhoneOverlayManager.shutdown()
+            AppLog.w("BOOT", "engine.start attempt 1 failed, retrying after 1.5s", e)
             // The previous opencode may still be releasing its database; one clean retry.
             engine.stop()
             delay(1500)
@@ -283,30 +324,77 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
             } catch (retry: CancellationException) {
                 throw retry
             } catch (retry: Exception) {
+                AppLog.e("BOOT", "engine.start attempt 2 failed", retry)
+                PhoneOverlayManager.shutdown()
                 engineError = retry.message ?: retry.toString()
                 return
             }
         }
         engineError = ""
+        AppLog.i("BOOT", "engineError=\"\" (UI ready=true) at +${SystemClock.elapsedRealtime() - tBoot}ms BEFORE refreshAll: open=$open msgs=${messages.size} startupChat=${prefs.startupChat} lastSession=${prefs.lastSession}")
         updateService()
         listener = viewModelScope.launch { listen() }
-        refreshAll()
-        prefs.lastSession?.takeIf { session(it) != null }?.let { if (open == null) openSession(it) }
+        open?.let { id ->
+            historyLoading = messages.isEmpty()
+            viewModelScope.launch { guard { loadMessages(id) } }
+        }
+        val previousList = sessionsVersion
+        val initialQuery = locationQuery()
+        refreshAll { if (sessionsVersion != previousList) warmHistory() }
+        if (initialQuery != locationQuery()) refreshLocation()
+        AppLog.i("BOOT", "refreshAll() done at +${SystemClock.elapsedRealtime() - tBoot}ms: sessions=${sessions.size} models=${models.size} asks=${asks.size} forms=${forms.size} curOpen=$open msgs=${messages.size}")
+        // Launch policy was applied before the first frame. Never undo a notification,
+        // user navigation or a send that happened while the engine was starting.
+        val current = open ?: return
+        if (sessionsVersion != previousList && session(current) == null && sending[current] != true) {
+            openSession(null)
+        } else {
+            guard { loadAsks(); loadQueue(current) }
+        }
+    }
+
+    private fun warmHistory() {
+        // Warm only the most recent idle chats, sequentially, without waiting for the model catalog.
+        val recent = sessions.filter { it.parent == null && it.id != open }.take(4)
+        viewModelScope.launch {
+            for (s in recent) {
+                delay(250)
+                if (!ready) break
+                if (open == s.id || busy[s.id] == true || session(s.id) == null || history[s.id] != null) continue
+                try { readHistory(s.id) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { AppLog.w("SESS", "History prefetch failed", e) }
+            }
+        }
     }
 
     fun restart() {
+        if (restarting) return
+        restarting = true
+        engineGeneration++
+        notice = null
+        refetchMessages?.cancel()
+        history.clear()
+        PhoneOverlayManager.shutdown()
+        AppLog.i("BOOT", "Brain.restart() called: open=$open engineStopped=$engineStopped busy=${busy.filterValues { it }.keys}")
         bootJob?.cancel()
         engineStopped = false
         listener?.cancel()
         engineError = null
         updateService()
         bootJob = viewModelScope.launch {
-            withContext(Dispatchers.IO) { engine.stop(); local.stop() }
-            boot()
+            try {
+                withContext(Dispatchers.IO) { engine.stop(); local.stop() }
+                boot()
+            } finally { restarting = false }
         }
     }
 
     fun stopEngine() {
+        engineGeneration++
+        restarting = false
+        PhoneOverlayManager.shutdown()
+        AppLog.i("BOOT", "Brain.stopEngine() called: open=$open busy=${busy.filterValues { it }.keys}")
         bootJob?.cancel()
         bootJob = null
         listener?.cancel()
@@ -323,6 +411,8 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     }
 
     fun engineTimedOut() {
+        PhoneOverlayManager.shutdown()
+        AppLog.w("BOOT", "Brain.engineTimedOut() open=$open")
         busy.clear()
         engineError = tr("Android остановил фоновый режим. Откройте приложение.", "Android stopped the background service. Open the app.")
         engineStopped = true
@@ -330,121 +420,122 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     }
 
     fun close() {
+        PhoneOverlayManager.release()
         terminals.toList().forEach { it.close() }
         viewModelScope.cancel()
         engine.stop()
         local.stop()
     }
 
-    private suspend fun guard(block: suspend () -> Unit) {
+    private suspend fun guard(background: Boolean = false, block: suspend () -> Unit) {
+        val generation = engineGeneration
         try {
             block()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            notice = e.message ?: e.toString()
+            AppLog.e("ERR", "guard caught exception (open=$open)", e)
+            if (generation == engineGeneration && ready && !background) notice = e.message ?: e.toString()
         }
     }
 
-    suspend fun refreshAll() = coroutineScope {
-        launch { guard { loadSessions(); loadActivity() } }
-        launch { guard { loadProviders() } }
-        launch { guard { loadAsks() } }
-        launch { guard { loadAgents() } }
+    suspend fun refreshAll() = refreshAll {}
+
+    private suspend fun refreshAll(afterSessions: () -> Unit) = coroutineScope {
+        launch { guard(background = true) { loadSessions(); loadActivity() }; afterSessions() }
+        launch { guard(background = true) { loadProviders() } }
+        launch { guard(background = true) { loadAsks() } }
+        launch { guard(background = true) { loadAgents() } }
     }
 
-    fun locationQuery(directory: String = session()?.directory ?: folder().absolutePath) = "?location[directory]=${Api.enc(directory)}"
+    private fun newChatFolder() = draft(null).folder.takeIf { it.isNotBlank() }?.let { File(it) }
+        ?: activeProject?.takeIf { it.isNotBlank() }?.let { File(it) } ?: folder()
+
+    fun locationQuery(directory: String = session()?.directory ?: newChatFolder().absolutePath) = "?location[directory]=${Api.enc(directory)}"
+
+    // History is still readable after a project folder is removed. Only the
+    // read-only catalog falls back to the workspace, never commands or edits.
+    private fun catalogQuery(): String {
+        val directory = session()?.directory ?: newChatFolder().absolutePath
+        return locationQuery(if (File(directory).isDirectory) directory else engine.workspace.absolutePath)
+    }
 
     suspend fun loadAgents() {
-        agents = api.get("/api/agent${locationQuery()}").getJSONArray("data").objects()
-        commands = api.get("/api/command${locationQuery()}").getJSONArray("data").objects()
+        val query = catalogQuery()
+        val nextAgents = api.get("/api/agent$query").getJSONArray("data").objects()
+        val nextCommands = api.get("/api/command$query").getJSONArray("data").objects()
+        if (query == catalogQuery()) {
+            agents = nextAgents
+            commands = nextCommands
+        }
     }
 
-    suspend fun loadProviders(allModels: Boolean = catalogLoaded) = providersLock.withLock {
-        val location = open
-        val query = "?location[directory]=${Api.enc(session()?.directory ?: folder().absolutePath)}"
-        val connections = api.get("/api/integration$query").optJSONArray("data").objects().map { Integration.from(it) }
-            .sortedBy { it.name.lowercase() }
-        if (location != open) return@withLock
-        integrations = connections
-        if (allModels) {
-            val raw = api.get("/api/model$query").getJSONArray("data")
-            if (location != open) return@withLock
-            val fetched = withContext(Dispatchers.IO) {
-                raw.objects().map { Model.from(it) }
-            }
-            for (m in fetched) knownModels[m.ref] = m
-            catalogLoaded = true
-            withContext(Dispatchers.IO) { runCatching { modelsCache.writeText(raw.toString()) } }
-        }
-        val selected = api.get("/api/model/default$query").optJSONObject("data")?.let { Model.from(it) }
-        if (location != open) return@withLock
-        val config = withContext(Dispatchers.IO) { runCatching { readConfig() }.getOrNull() }
-        disabledProviders = config?.optJSONArray("policies")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
-            ?.filter { it.str("action") == "provider.use" && it.str("effect") == "deny" }
-            ?.mapNotNull { it.str("resource") }?.toSet() ?: emptySet()
-        val configured = config?.optJSONObject("providers")
-        // Entries created only to disable a built-in model hold nothing but "models"; providers with
-        // a package/npm are the ones the user added and are the only ones with a switch.
-        customProviders = configured?.keys()?.asSequence()?.filter { id ->
-            configured.optJSONObject(id)?.let { it.has("package") || it.has("npm") } == true
-        }?.toSet() ?: emptySet()
-        providerConfig = configured
-        integrations = integrations + customProviders.filter { id -> integrations.none { it.id == id } }.map { id ->
-            Integration(id, configured?.optJSONObject(id)?.str("name") ?: id, emptyList(), emptyList())
-        }
+    private fun applyCatalog(config: JSONObject, connections: List<Integration>, fetched: List<Model>?, selected: Model?) {
+        val providers = config.optJSONObject("providers") ?: JSONObject()
+        val custom = providers.customProviderIds()
+        val removed = customProviders - custom
+        disabledProviders = config.disabledProviderIds()
+        customProviders = custom
+        val builtIns = connections.filter { it.id !in removed && it.id !in custom }
+        integrations = (builtIns + custom.map { id ->
+            val old = connections.firstOrNull { it.id == id }
+            Integration(id, providers.optJSONObject(id)?.str("name") ?: id,
+                old?.methods.orEmpty(), old?.connections.orEmpty())
+        }).sortedBy { it.name.lowercase() }
+        val localId = com.opencode.engine.Local.PROVIDER
+        val installed = local.installed().toSet()
+        val available = integrations.mapTo(mutableSetOf(localId)) { it.id }
+        val order = prefs.modelOrder.mapValues { (_, ids) -> ids.withIndex().associate { it.value to it.index } }
+        models = catalogModels(models, fetched, selected, providers, available, disabledProviders)
+            .filterNot { it.provider == localId && it.id !in installed }
+            .sortedWith(compareBy<Model> { it.provider }
+                .thenBy { m -> order[m.provider]?.get(m.id) ?: Int.MAX_VALUE }
+                .thenByDescending { it.released }.thenBy { it.name.lowercase() })
+        val nextOrder = models.groupBy { it.provider }.mapValues { entry -> entry.value.map { it.id } }
+        defaultModel = (if (fetched == null) defaultModel else selected?.ref)?.takeIf { model(it) != null }
+        fun keep(ref: String) = ref.substringBefore('/') !in removed &&
+            (ref.substringBefore('/') !in custom || model(ref) != null)
+        val next = prefs.copy(modelOrder = nextOrder, model = prefs.model?.takeIf(::keep),
+            favourites = prefs.favourites.filter(::keep), recent = prefs.recent.filter(::keep),
+            variants = prefs.variants.filterKeys(::keep))
+        if (prefs != next) update { next }
+    }
 
-        configured?.keys()?.forEach { pId ->
-            val pModels = configured.optJSONObject(pId)?.optJSONObject("models") ?: return@forEach
-            for (mId in pModels.keys().asSequence()) {
-                val ref = "$pId/$mId"
-                if (ref !in knownModels) {
-                    val mObj = pModels.optJSONObject(mId) ?: JSONObject()
-                    knownModels[ref] = Model(
-                        id = mId,
-                        provider = pId,
-                        name = mObj.str("name") ?: mId,
-                        variants = emptyList(),
-                        images = false,
-                        context = mObj.optJSONObject("limit")?.optLong("context") ?: 131072,
-                        costIn = null,
-                        costOut = null,
-                        released = 0,
-                        enabled = !mObj.optBoolean("disabled")
-                    )
+    suspend fun loadProviders() = providersLock.withLock {
+        if (reloadPending) return@withLock
+        val revision = configRevision
+        val query = catalogQuery()
+        val connections = api.get("/api/integration$query").getJSONArray("data").objects().map { Integration.from(it) }
+        val raw = api.get("/api/model$query").getJSONArray("data")
+        val fetched = withContext(Dispatchers.IO) { raw.objects().map { Model.from(it) } }
+        val selected = api.get("/api/model/default$query").optJSONObject("data")?.let { Model.from(it) }
+        val config = readConfig()
+        if (revision != configRevision || query != catalogQuery()) return@withLock
+        applyCatalog(config, connections, fetched, selected)
+        cacheLock.withLock {
+            if (revision == configRevision) {
+                val refs = models.mapTo(hashSetOf()) { it.ref }
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val kept = raw.objects().filter { "${it.str("providerID")}/${it.str("id")}" in refs }
+                        modelsCache.writeText(JSONArray(kept).toString())
+                    }.onFailure { AppLog.w("BOOT", "Cannot cache models", it) }
                 }
             }
         }
-
-        val installedLocal = local.installed().toSet()
-        val localPrefix = "${com.opencode.engine.Local.PROVIDER}/"
-        knownModels.keys.filter { it.startsWith(localPrefix) }
-            .filter { it.removePrefix(localPrefix) !in installedLocal }
-            .forEach { knownModels.remove(it) }
-
-        val order = modelOrder.ifEmpty { prefs.modelOrder }
-        val pool = (knownModels.values + models).distinctBy { it.ref }
-            .filterNot { it.provider == com.opencode.engine.Local.PROVIDER && it.id !in installedLocal }
-        models = pool.map { m ->
-            val isExplicitlyDisabled = configured?.optJSONObject(m.provider)?.optJSONObject("models")?.optJSONObject(m.id)?.optBoolean("disabled") == true
-            val isProviderDisabled = m.provider in disabledProviders
-            m.copy(enabled = !isExplicitlyDisabled && !isProviderDisabled)
-        }.sortedWith(compareBy<Model> { it.provider }
-            .thenBy { m -> order[m.provider]?.indexOf(m.id)?.takeIf { it >= 0 } ?: Int.MAX_VALUE }
-            .thenByDescending { it.released }
-            .thenBy { it.name.lowercase() })
-        modelOrder.clear()
-        modelOrder.putAll(models.groupBy { it.provider }.mapValues { entry -> entry.value.map { it.id } })
-        if (prefs.modelOrder != modelOrder) update { it.copy(modelOrder = modelOrder.toMap()) }
-        defaultModel = selected?.ref
-        if (selected != null && models.none { it.ref == selected.ref }) models = models + selected
     }
 
     private suspend fun loadSessions() = sessionsLock.withLock {
         val raw = api.get("/api/session").getJSONArray("data")
         val list = raw.objects()
             .map { Session.from(it) }
+        val updated = list.associate { it.id to it.updated }
+        for (old in sessions) {
+            if (old.updated != updated[old.id] && old.id != open) history.invalidate(old.id)
+        }
+        sessionsVersion++
         sessions = list.sortedByDescending { it.updated }
+        AppLog.d("SESS", "loadSessions count=${list.size} open=$open")
         val ids = list.mapTo(HashSet()) { it.id }
         busy.keys.retainAll(ids)
         sending.keys.retainAll(ids)
@@ -460,15 +551,28 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         val active = api.get("/api/session/active").getJSONObject("data")
         for (id in busy.keys.toSet() + active.keys().asSequence().toSet()) {
             if (!canReconcileActivity(sending[id] == true, before[id], lastActivity[id])) continue
-            busy[id] = active.has(id)
+            val was = busy[id] == true
+            val now = active.has(id)
+            if (was != now) AppLog.d("SESS", "loadActivity busy[$id]: $was -> $now")
+            if (was != now) {
+                history.invalidate(id)
+                if (id == open) soonMessages(settled = !now)
+            }
+            if (was && !now) PhoneOverlayManager.finishSession(id)
+            busy[id] = now
             lastActivity[id] = SystemClock.elapsedRealtime()
         }
         updateService()
-        soonMessages(settled = true)
     }
 
     private suspend fun loadQueue(id: String) = queueLock.withLock {
-        queue[id] = api.get("/api/session/$id/inbox").getJSONArray("data").objects().filter { it.str("type") == "user" }
+        try {
+            queue[id] = api.get("/api/session/$id/inbox").getJSONArray("data").objects().filter { it.str("type") == "user" }
+        } catch (e: com.opencode.engine.ApiError) {
+            // The final execution event can arrive just before deletion.
+            if (e.code != 404) throw e
+            queue.remove(id)
+        }
     }
 
     /** Removes a queued message from the server and hands it back so the composer can restore it. */
@@ -480,10 +584,26 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         }
     }
 
-    private suspend fun loadMessages(id: String) {
-        val raw = api.get("/api/session/$id/message?limit=200").optJSONArray("data").objects()
-        val list = withContext(Dispatchers.IO) { raw.mapNotNull { Message.from(it, ::attachment) }.reversed() }
-        if (open == id) messages = list
+    private suspend fun readHistory(id: String) = history.read(id, fetch = {
+        val start = SystemClock.elapsedRealtime()
+        val list = withContext(Dispatchers.IO) {
+            api.get("/api/session/$id/message?limit=200").getJSONArray("data").objects()
+                .mapNotNull { Message.from(it, ::attachment) }.asReversed()
+        }
+        AppLog.d("SESS", "history($id) count=${list.size} ms=${SystemClock.elapsedRealtime() - start}")
+        list
+    }, retain = { busy[id] != true })
+
+    private suspend fun loadMessages(id: String, force: Boolean = true) {
+        if (force) history.invalidate(id)
+        try {
+            val list = readHistory(id) ?: return
+            if (open == id) messages = list
+        } catch (e: Exception) {
+            if (open == id && e !is CancellationException) historyLoading = false
+            throw e
+        }
+        if (open == id) historyLoading = false
     }
 
     /** The picture itself when it is still on the phone, else its bytes from opencode written to the cache once. */
@@ -507,11 +627,13 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         val permissions = mutableListOf<Ask>()
         val pending = mutableListOf<JSONObject>()
         for (directory in directories) {
+            if (!File(directory).isDirectory) continue
             permissions += api.get("/api/permission/request${locationQuery(directory)}").optJSONArray("data").objects().map { Ask.from(it) }
             pending += api.get("/api/form${locationQuery(directory)}").optJSONArray("data").objects()
         }
         asks = permissions.distinctBy { it.id }
         forms = pending.distinctBy { it.str("id") }
+        PhoneOverlayManager.waitingForUser((asks.map { it.session } + forms.mapNotNull { it.str("sessionID") }).toSet())
         val formIds = forms.mapNotNull { it.str("id") }.toSet()
         hiddenForms.keys.retainAll(formIds)
         formAnswers.keys.retainAll(formIds)
@@ -525,7 +647,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
             delay(120)
             guard { loadMessages(id) }
             // once a turn is over the stored messages hold everything that streamed
-            if (settled && busy[id] != true) live.clear()
+            if (settled && open == id && busy[id] != true) clearLive()
         }
     }
 
@@ -550,15 +672,20 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                     api.events { e -> eventChannel.trySend(e) }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppLog.w("SSE", "events() disconnected/failed: ${e.javaClass.simpleName}: ${e.message}")
                 }
+                history.clear()
                 delay(1000)
                 if (!engine.running) {
-                    engineError = tr("opencode остановился", "opencode stopped") + "\n" + tailOf(engine.log, 1200)
+                    val tail = tailOf(engine.log, 1200)
+                    AppLog.e("ENGINE", "opencode died while listening: $tail")
+                    PhoneOverlayManager.shutdown()
+                    engineError = tr("opencode остановился", "opencode stopped") + "\n" + tail
                     return
                 }
                 updateService()
-                guard { loadSessions(); loadActivity(); loadAsks(); open?.let { loadQueue(it) } }
+                guard(background = true) { loadSessions(); loadActivity(); loadAsks(); open?.let { loadQueue(it) } }
                 soonMessages()
             }
         } finally {
@@ -570,7 +697,14 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         val type = e.str("type") ?: return
         val data = e.optJSONObject("data") ?: JSONObject()
         val sid = data.str("sessionID")
+        if (type != "session.text.delta" && type != "session.reasoning.delta") {
+            AppLog.d("SSE", "event type=$type sid=$sid open=$open")
+        }
         if (sid != null && type.startsWith("session.")) lastActivity[sid] = SystemClock.elapsedRealtime()
+        val changesHistory = type.startsWith("session.") && !type.startsWith("session.inbox.") &&
+            type !in setOf("session.created", "session.renamed", "session.model.selected", "session.moved",
+                "session.text.delta", "session.reasoning.delta")
+        if (sid != null && changesHistory) history.invalidate(sid)
         when {
             type == "session.text.delta" || type == "session.reasoning.delta" -> {
                 if (sid != open) return
@@ -583,26 +717,34 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
             }
             type == "session.execution.started" && sid != null -> { busy[sid] = true; updateService() }
             type.startsWith("session.execution.") && sid != null -> {
+                PhoneOverlayManager.finishSession(sid)
                 busy[sid] = false
                 updateService()
                 soonSessions()
-                viewModelScope.launch { guard { loadQueue(sid) } }
+                viewModelScope.launch { guard(background = true) { loadQueue(sid) } }
                 if (sid == open) { soonMessages(settled = true); return }
             }
             type.startsWith("session.inbox.") && sid != null -> {
-                viewModelScope.launch { guard { loadQueue(sid) } }
+                viewModelScope.launch { guard(background = true) { loadQueue(sid) } }
             }
-            type == "session.created" || type == "session.renamed" || type == "session.deleted" ||
+            type == "session.deleted" && sid != null -> {
+                queue.remove(sid)
+                if (sid == open) openSession(null)
+                soonSessions()
+                return
+            }
+            type == "session.created" || type == "session.renamed" ||
                 type == "session.model.selected" || type == "session.moved" -> soonSessions()
             type.startsWith("permission.") || type.startsWith("form.") || type.startsWith("session.form") -> {
-                viewModelScope.launch { guard { loadAsks() } }
+                viewModelScope.launch { guard(background = true) { loadAsks() } }
             }
             type.startsWith("integration.") || type.startsWith("credential.") || type.startsWith("config.") ||
                 type.startsWith("provider.") || type.startsWith("model.") || type.startsWith("catalog.") -> {
-                viewModelScope.launch { guard { loadProviders() } }
+                catalogRefresh?.cancel()
+                catalogRefresh = viewModelScope.launch { delay(200); guard(background = true) { loadProviders() } }
             }
         }
-        if (sid != null && sid == open && type.startsWith("session.")) soonMessages()
+        if (sid != null && sid == open && changesHistory) soonMessages()
     }
 
     private fun updateService() {
@@ -647,11 +789,10 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         val used = currentModel()?.ref == ref || defaultModel == ref || sessions.any { it.model == ref }
         local.remove(id)
         localRevision++
-        knownModels.remove(ref)
         models = models.filterNot { it.ref == ref }
         if (defaultModel == ref) defaultModel = null
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            cacheLock.withLock { withContext(Dispatchers.IO) {
                 runCatching {
                     // keep the raw API objects: Model.json() would drop variants, images and cost
                     val cached = org.json.JSONArray(modelsCache.readText())
@@ -663,7 +804,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                     }
                     modelsCache.writeText(kept.toString())
                 }
-            }
+            } }
             // Deleting a file must not interrupt an answer in another chat.
             while (busy.values.any { it } || sending.values.any { it } || creating) delay(1000)
             if (used) restart()
@@ -671,7 +812,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     }
 
     fun currentContextTokens(): Long {
-        val compactionIndex = messages.indexOfLast { it.role == "compaction" }
+        val compactionIndex = messages.indexOfLast { it.role == "compaction" && it.done }
         if (compactionIndex >= 0) {
             val postAssistant = messages.subList(compactionIndex + 1, messages.size)
                 .lastOrNull { it.role == "assistant" && it.tokensIn > 0 }
@@ -757,10 +898,19 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     fun variantOf(m: Model) = prefs.variants[m.ref]?.takeIf { it in m.variants } ?: ""
 
     fun update(change: (Prefs) -> Prefs) {
-        prefs = change(prefs)
+        val prev = prefs
+        prefs = change(prev)
+        if (prev.startupChat != prefs.startupChat || prev.lastSession != prefs.lastSession ||
+            prev.phoneControl != prefs.phoneControl || prev.permissionMode != prefs.permissionMode ||
+            prev.model != prefs.model || prev.folder != prefs.folder || prev.alpineRoot != prefs.alpineRoot ||
+            prev.language != prefs.language || prev.theme != prefs.theme) {
+            AppLog.i("PREFS", "update: startupChat=${prev.startupChat}->${prefs.startupChat} last=${prev.lastSession}->${prefs.lastSession} phone=${prev.phoneControl}->${prefs.phoneControl} perm=${prev.permissionMode}->${prefs.permissionMode} model=${prev.model}->${prefs.model} folder='${prev.folder}'->'${prefs.folder}'")
+        }
         Lang.mode = prefs.language
         val now = prefs
-        viewModelScope.launch { prefsLock.withLock { withContext(Dispatchers.IO) { Prefs.save(ctx, now) } } }
+        viewModelScope.launch { prefsLock.withLock { withContext(Dispatchers.IO) {
+            runCatching { Prefs.save(ctx, now) }.onFailure { AppLog.e("PREFS", "Prefs.save failed", it) }
+        } } }
     }
 
     private fun ref(m: Model) = jsonOf("id" to m.id, "providerID" to m.provider, "variant" to variantOf(m).ifEmpty { null })
@@ -782,34 +932,12 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     /** opencode's own agent with tools, or the plain chat for models on the phone unless asked otherwise. */
     fun agentFor(m: Model) = session()?.agent ?: if (isLocal(m) && !prefs.localTools) "chat" else prefs.agent
 
-    fun optimisticProvider(id: String, on: Boolean) {
-        disabledProviders = if (on) disabledProviders - id else disabledProviders + id
-        models = models.map { if (it.provider == id) it.copy(enabled = on) else it }
-    }
-
-    fun optimisticModel(provider: String, model: String, on: Boolean) {
-        val ref = "$provider/$model"
-        knownModels[ref]?.let { knownModels[ref] = it.copy(enabled = on) }
-        models = models.map { if (it.provider == provider && it.id == model) it.copy(enabled = on) else it }
-    }
-
-    /** Saved from the app's scope: leaving the screen must not cancel the write or show a cancellation as an error. */
     fun toggleProvider(id: String, on: Boolean) {
-        optimisticProvider(id, on)
-        viewModelScope.launch {
-            try { setProviderEnabled(id, on) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { optimisticProvider(id, !on); notice = e.message }
-        }
+        viewModelScope.launch { guard { setProviderEnabled(id, on) } }
     }
 
     fun toggleModel(provider: String, model: String, on: Boolean) {
-        optimisticModel(provider, model, on)
-        viewModelScope.launch {
-            try { setModelEnabled(provider, model, on) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { optimisticModel(provider, model, !on); notice = e.message }
-        }
+        viewModelScope.launch { guard { setModelEnabled(provider, model, on) } }
     }
 
     fun pickAgent(id: String) {
@@ -850,21 +978,42 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         }
         api.post("/api/session/$id/move", jsonOf("directory" to folder.absolutePath))
         loadSessions()
-        if (open == id) { loadAsks(); loadProviders(allModels = true) }
+        if (open == id) {
+            activeProject = folder.absolutePath
+            refreshLocation()
+        }
     }
 
     fun openSession(id: String?) {
+        val caller = Throwable().stackTrace.drop(1).firstOrNull {
+            it.className.startsWith("com.opencode") && it.methodName != "openSession"
+        }?.let { "${it.fileName}:${it.lineNumber} ${it.methodName}" } ?: "unknown"
+        AppLog.i("NAV", "openSession($id) prevOpen=$open prevMsgs=${messages.size} prevLive=${live.size} startupChat=${prefs.startupChat} screens=${screens.toList()} caller=$caller")
+        val previousLocation = catalogQuery()
+        refetchMessages?.cancel()
         open = id
         update { it.copy(lastSession = id) }
-        messages = emptyList()
+        val cached = id?.let { history[it] }
+        messages = cached.orEmpty()
+        historyLoading = id != null && cached == null
         clearLive()
-        forms = emptyList()
+        updateService()
+        if (!ready) return
         if (id != null) {
-            session(id)?.directory?.let { activeProject = it }
-            viewModelScope.launch { guard { loadMessages(id); loadAsks(); loadQueue(id) } }
+            session(id)?.directory?.takeIf { File(it).isDirectory }?.let { activeProject = it }
+            if (cached == null) viewModelScope.launch { guard { loadMessages(id, force = false) } }
+            else AppLog.d("SESS", "history($id) cache hit")
+            viewModelScope.launch { guard(background = true) { loadQueue(id) } }
         }
-        viewModelScope.launch { guard { loadProviders(allModels = id != null && model(session(id)?.model) == null) } }
-        viewModelScope.launch { guard { loadAgents() } }
+        if (catalogQuery() != previousLocation) refreshLocation()
+        else viewModelScope.launch { guard(background = true) { loadAsks() } }
+    }
+
+    fun refreshLocation() {
+        if (!ready) return
+        viewModelScope.launch { guard(background = true) { loadProviders() } }
+        viewModelScope.launch { guard(background = true) { loadAgents() } }
+        viewModelScope.launch { guard(background = true) { loadAsks() } }
     }
 
     fun rename(s: Session, title: String) = viewModelScope.launch {
@@ -874,6 +1023,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     fun delete(s: Session) = viewModelScope.launch {
         guard {
             api.delete("/api/session/${s.id}")
+            history.invalidate(s.id)
             queue.remove(s.id)
             busy.remove(s.id)
             if (open == s.id) openSession(null)
@@ -892,13 +1042,12 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         val selectedAgents = draft(target).agents.toList()
         if (creating || (target != null && sending[target] == true)) return
         if (target == null) creating = true else sending[target] = true
+        AppLog.i("CHAT", "send target=$target shell=$shell pics=${pictures.size} model=${m?.ref} textLen=${value.length}")
         viewModelScope.launch {
             var id = target
             try { guard {
                 if (id == null) {
-                    val chosen = draft(target).folder.takeIf { it.isNotBlank() }?.let { File(it) }
-                        ?: activeProject?.takeIf { it.isNotBlank() }?.let { File(it) }
-                        ?: folder()
+                    val chosen = newChatFolder()
                     if (!chosen.isDirectory) check(withContext(Dispatchers.IO) { chosen.mkdirs() }) {
                         tr("Не удалось создать папку ${chosen.absolutePath}. Проверьте разрешение «Доступ ко всем файлам».",
                             "Could not create ${chosen.absolutePath}. Check the all-files permission.")
@@ -924,6 +1073,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                 onSent()
                 saveDraft(target)
                 if (target == null && open == target) {
+                    AppLog.i("CHAT", "send created session $id -> switching open null->$id")
                     open = id
                     update { it.copy(lastSession = id) }
                     messages = emptyList()
@@ -960,6 +1110,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     }
 
     fun stopSession(id: String) {
+        PhoneOverlayManager.finishSession(id)
         viewModelScope.launch { guard {
             api.post("/api/session/$id/interrupt")
             busy[id] = false
@@ -985,10 +1136,33 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         loadSessions(); openSession(made)
     }
 
-    suspend fun compactSession(id: String) { api.post("/api/session/$id/compact"); loadMessages(id); loadActivity() }
-    suspend fun stageRevert(id: String, message: String) { api.post("/api/session/$id/revert/stage", jsonOf("messageID" to message)); loadMessages(id) }
-    suspend fun clearRevert(id: String) { api.delete("/api/session/$id/revert"); loadMessages(id) }
-    suspend fun commitRevert(id: String) { api.post("/api/session/$id/revert/commit"); loadMessages(id) }
+    suspend fun compactSession(id: String) {
+        val request = api.post("/api/session/$id/compact").getJSONObject("data").getString("id")
+        // The inbox ID is also the ID of the projected compaction message.
+        val complete = kotlinx.coroutines.withTimeoutOrNull(180_000) {
+            while (true) {
+                delay(900)
+                val message = try {
+                    api.get("/api/session/$id/message/$request").getJSONObject("data")
+                } catch (e: com.opencode.engine.ApiError) {
+                    if (e.code == 404) continue
+                    throw e
+                }
+                when (message.str("status")) {
+                    "completed" -> return@withTimeoutOrNull true
+                    "failed" -> error(message.optJSONObject("error")?.str("message")
+                        ?: tr("Сжатие завершилось с ошибкой", "Compaction failed"))
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            false
+        }
+        loadMessages(id); loadActivity()
+        check(complete == true) { tr("Запрос принят, сжатие ещё не подтверждено", "Request accepted, compaction not yet confirmed") }
+    }
+    suspend fun stageRevert(id: String, message: String) { api.post("/api/session/$id/revert/stage", jsonOf("messageID" to message)); loadMessages(id); loadSessions() }
+    suspend fun clearRevert(id: String) { api.delete("/api/session/$id/revert"); loadMessages(id); loadSessions() }
+    suspend fun commitRevert(id: String) { api.post("/api/session/$id/revert/commit"); loadMessages(id); loadSessions() }
 
     fun resend(user: Message, text: String = user.text, pictures: List<String> = user.files) {
         val id = open ?: return
@@ -1012,6 +1186,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     }
 
     fun reply(ask: Ask, decision: String) = viewModelScope.launch {
+        AppLog.i("PERM", "reply ask=${ask.id} action=${ask.action} decision=$decision session=${ask.session}")
         guard {
             api.post("/api/session/${ask.session}/permission/${ask.id}/reply", jsonOf("decision" to decision))
             loadAsks()
@@ -1033,11 +1208,12 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                 val path = "/api/session/${form.getString("sessionID")}/form/$id"
                 if (answer == null) api.delete(path) else api.post("$path/reply", jsonOf("answer" to answer))
                 formAnswers.remove(id)
-                guard { loadAsks() }
+                guard(background = true) { loadAsks() }
             } catch (e: CancellationException) {
                 hiddenForms.remove(id)
                 throw e
             } catch (e: Exception) {
+                AppLog.e("FORM", "settleForm($id) failed", e)
                 formErrors[id] = e.message ?: e.toString()
                 hiddenForms.remove(id)
                 if (open == form.str("sessionID") && forms.none { it.str("id") == id }) forms = listOf(form) + forms
@@ -1133,7 +1309,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                     val root = skillFile.parentFile ?: staging
                     val folderName = if (root != staging) root.name else name.substringBeforeLast('.').ifBlank { "skill" }
                     val safeName = folderName.lowercase().replace(Regex("[^a-z0-9._-]+"), "-")
-                    val folder = File(skillsDir, safeName)
+                    val folder = com.opencode.data.skillFolder(skillsDir, safeName)
                     folder.deleteRecursively()
                     root.copyRecursively(folder, overwrite = true)
                 } finally {
@@ -1143,7 +1319,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                 val text = bytes.toString(Charsets.UTF_8)
                 val title = Regex("(?m)^name:\\s*[\"']?([^\"'\\n]+)").find(text)?.groupValues?.get(1)?.trim()
                     ?: name.substringBeforeLast('.').takeIf { it != "SKILL" } ?: "skill"
-                val folder = File(skillsDir, title.lowercase().replace(Regex("[^a-z0-9._-]+"), "-"))
+                val folder = com.opencode.data.skillFolder(skillsDir, title.lowercase().replace(Regex("[^a-z0-9._-]+"), "-"))
                 folder.mkdirs()
                 File(folder, "SKILL.md").writeText(text)
             }
@@ -1152,7 +1328,10 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     }
 
     /** Only the skills that live in the app's own skills folder can be removed from here. */
-    fun removable(skillPath: String) = File(skillPath).absolutePath.startsWith(skillsDir.absolutePath + "/")
+    fun removable(skillPath: String) = runCatching {
+        val file = File(skillPath).canonicalFile
+        file.name.equals("SKILL.md", true) && file.parentFile?.parentFile == skillsDir.canonicalFile
+    }.getOrDefault(false)
 
     suspend fun removeSkill(skillPath: String) {
         if (!removable(skillPath)) return
@@ -1166,17 +1345,14 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         else JSONObject(text.lines().filterNot { it.trimStart().startsWith("//") }.joinToString("\n"))
     }
 
-    suspend fun addMcp(name: String, server: JSONObject) {
-        val c = readConfig()
+    suspend fun addMcp(name: String, server: JSONObject) = editConfig { c ->
         val mcp = c.optJSONObject("mcp") ?: JSONObject().also { c.put("mcp", it) }
         val servers = mcp.optJSONObject("servers") ?: JSONObject().also { mcp.put("servers", it) }
         servers.put(name, server)
-        saveConfig(c.toString(2))
     }
 
-    suspend fun saveAgent(id: String, value: JSONObject?) {
+    suspend fun saveAgent(id: String, value: JSONObject?) = editConfig { config ->
         require(id.matches(Regex("[a-zA-Z0-9._/-]+")) && !id.contains("..")) { "Invalid agent ID" }
-        val config = readConfig()
         val agents = config.optJSONObject("agents") ?: JSONObject().also { config.put("agents", it) }
         val current = agents.optJSONObject(id) ?: JSONObject()
         if (value == null) current.put("disabled", true) else {
@@ -1185,69 +1361,109 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
             current.remove("disabled")
         }
         agents.put(id, current)
-        saveConfig(config.toString(2))
     }
 
-    suspend fun savePermissions(rules: JSONArray) {
-        val config = readConfig()
+    suspend fun savePermissions(rules: JSONArray) = editConfig { config ->
         config.put("permissions", rules)
-        saveConfig(config.toString(2))
     }
 
     /** Provider switches live in top-level policies: action provider.use, effect deny. */
-    suspend fun setProviderEnabled(id: String, on: Boolean) {
-        val config = readConfig()
+    suspend fun setProviderEnabled(id: String, on: Boolean) = editConfig(providerChange = true) { config ->
         val all = config.optJSONArray("policies")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }.orEmpty()
-        val kept = all.filterNot { it.str("action") == "provider.use" && it.str("resource") == id }
+        val kept = all.filterNot { it.str("action") == "provider.use" && it.str("resource") == id && it.str("effect") == "deny" }
         val next = if (on) kept else kept + jsonOf("action" to "provider.use", "resource" to id, "effect" to "deny")
         config.put("policies", JSONArray(next))
-        saveConfig(config.toString(2))
     }
 
-    suspend fun setModelEnabled(provider: String, model: String, on: Boolean) {
-        val config = readConfig()
+    suspend fun setModelEnabled(provider: String, model: String, on: Boolean) = editConfig(providerChange = true) { config ->
         val providers = config.optJSONObject("providers") ?: JSONObject().also { config.put("providers", it) }
         val entry = providers.optJSONObject(provider) ?: JSONObject().also { providers.put(provider, it) }
         val models = entry.optJSONObject("models") ?: JSONObject().also { entry.put("models", it) }
         val modelEntry = models.optJSONObject(model) ?: JSONObject().also { models.put(model, it) }
         if (on) modelEntry.remove("disabled") else modelEntry.put("disabled", true)
-        saveConfig(config.toString(2))
     }
 
-    /** Adds an OpenAI-compatible provider with one chat model. */
-    suspend fun addProvider(id: String, name: String, baseURL: String, key: String, models: List<Pair<String, String>>) {
+    suspend fun getCustomProvider(id: String): CustomProviderData? = withContext(Dispatchers.IO) {
+        val config = readConfig()
+        val prov = config.optJSONObject("providers")?.optJSONObject(id) ?: return@withContext null
+        val name = prov.optString("name", id)
+        val settings = prov.optJSONObject("settings")
+        val baseURL = settings?.optString("baseURL") ?: ""
+        val apiKey = settings?.optString("apiKey") ?: ""
+        val modelsObj = prov.optJSONObject("models")
+        val models = mutableListOf<CustomModelConfig>()
+        if (modelsObj != null) {
+            for (key in modelsObj.keys()) {
+                val m = modelsObj.optJSONObject(key) ?: continue
+                val mName = m.optString("name", key)
+                val mContext = m.optJSONObject("limit")?.optLong("context")?.takeIf { it > 0 } ?: 131072L
+                val mOutput = m.optJSONObject("limit")?.optLong("output")?.takeIf { it > 0 } ?: 8192L
+                val mImages = "image" in m.optJSONObject("capabilities")?.optJSONArray("input").strings()
+                models.add(CustomModelConfig(key, mName, mContext, mOutput, mImages))
+            }
+        }
+        CustomProviderData(id, name, baseURL, apiKey, models)
+    }
+
+    suspend fun saveCustomProvider(id: String, name: String, baseURL: String, key: String, models: List<CustomModelConfig>, oldId: String? = null) = editConfig(providerChange = true) { config ->
         require(id.matches(Regex("[a-zA-Z0-9._-]+"))) { "Invalid provider ID" }
-        require(baseURL.startsWith("http") && models.isNotEmpty() && models.all { it.first.isNotBlank() }) { "Invalid base URL or model" }
-        val config = readConfig()
+        val uri = runCatching { java.net.URI(baseURL) }.getOrNull()
+        require(uri?.scheme in listOf("http", "https") && !uri?.host.isNullOrBlank() &&
+            models.isNotEmpty() && models.all { it.id.isNotBlank() && it.context > 0 && it.output > 0 }) { "Invalid base URL or model" }
+        require(models.distinctBy { it.id }.size == models.size) { tr("ID моделей должны различаться", "Duplicate model ID") }
         val providers = config.optJSONObject("providers") ?: JSONObject().also { config.put("providers", it) }
+        require(id == oldId || (id != com.opencode.engine.Local.PROVIDER && !providers.has(id) && integrations.none { it.id == id })) {
+            tr("Этот ID провайдера уже занят", "Provider ID already in use")
+        }
+        val existingProv = oldId?.let { providers.getJSONObject(it) }
+        if (oldId != null && oldId != id) config.removeProviderReferences(oldId, id)
+        val existingModels = existingProv?.optJSONObject("models")
         val entries = JSONObject()
-        for ((modelId, modelName) in models) entries.put(modelId, jsonOf("name" to modelName.ifBlank { modelId },
-            "limit" to jsonOf("context" to 131072, "output" to 8192),
-            "capabilities" to jsonOf("tools" to true, "input" to JSONArray().put("text"), "output" to JSONArray().put("text"))))
-        providers.put(id, jsonOf(
-            "name" to name.ifBlank { id }, "package" to "@opencode/ai/providers/openai-compatible",
-            "settings" to jsonOf("baseURL" to baseURL.trimEnd('/'), "apiKey" to key),
-            "models" to entries
-        ))
-        saveConfig(config.toString(2))
+        for (m in models) {
+            val inputCaps = JSONArray().put("text")
+            if (m.images) inputCaps.put("image")
+            val entry = existingModels?.optJSONObject(m.id) ?: JSONObject()
+            val limit = entry.optJSONObject("limit") ?: JSONObject()
+            val caps = entry.optJSONObject("capabilities") ?: jsonOf("tools" to true, "output" to JSONArray().put("text"))
+            entry.put("name", m.name.ifBlank { m.id })
+                .put("limit", limit.put("context", m.context).put("output", m.output))
+                .put("capabilities", caps.put("input", inputCaps))
+            entries.put(m.id, entry)
+        }
+        val provider = existingProv ?: jsonOf("package" to "@opencode/ai/providers/openai-compatible")
+        val settings = provider.optJSONObject("settings") ?: JSONObject()
+        provider.put("name", name.ifBlank { id })
+            .put("settings", settings.put("baseURL", baseURL.trimEnd('/')).put("apiKey", key))
+            .put("models", entries)
+        providers.put(id, provider)
     }
 
-    suspend fun toggleMcp(name: String, enabled: Boolean) {
-        val config = readConfig()
+    fun removeProvider(id: String) {
+        viewModelScope.launch {
+            guard {
+                editConfig(providerChange = true) { config ->
+                    require(id in config.getJSONObject("providers").customProviderIds())
+                    config.removeProviderReferences(id)
+                }
+                toast = tr("Провайдер удалён", "Provider deleted")
+                // Credentials are separate from the key stored in the custom provider settings.
+                disconnect(id)
+            }
+        }
+    }
+
+    suspend fun toggleMcp(name: String, enabled: Boolean) = editConfig { config ->
         val server = config.optJSONObject("mcp")?.optJSONObject("servers")?.optJSONObject(name)
             ?: error(tr("Этот MCP настроен плагином или проектом; измените его конфигурацию", "This MCP is configured by a plugin or project; edit its source configuration"))
         server.put("disabled", !enabled)
-        saveConfig(config.toString(2))
     }
 
-    suspend fun removeMcp(name: String) {
-        val c = readConfig()
+    suspend fun removeMcp(name: String) = editConfig { c ->
         c.optJSONObject("mcp")?.let { mcp ->
             mcp.optJSONObject("servers")?.remove(name)
             // Older OpencodeM wrote the V1 flat layout; let users remove those entries too.
             if (mcp.optJSONObject(name)?.has("type") == true) mcp.remove(name)
         }
-        saveConfig(c.toString(2))
     }
 
     // ---- the app's own instructions ----
@@ -1288,15 +1504,22 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     /** Whether su is present on the device. */
     val hasSu: Boolean get() = File("/system/bin/su").exists() || File("/system/xbin/su").exists()
 
+    /** Whether accessibility service is connected and active. */
+    val hasAccessibility: Boolean get() = OpencodeAccessibilityService.isAvailable
+
     /** Proactively requests or tests root access (prompting Magisk overlay or checking KernelSU/APatch). */
     suspend fun requestRootAccess(): Boolean = withContext(Dispatchers.IO) {
-        if (!hasSu) return@withContext false
+        if (!hasSu) {
+            AppLog.w("ROOT", "requestRootAccess: su binary missing")
+            return@withContext false
+        }
         runCatching {
             val p = ProcessBuilder("/system/bin/su", "-c", "id").start()
             val ok = p.waitFor(25, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0
             if (!ok) runCatching { p.destroy() }
+            AppLog.i("ROOT", "requestRootAccess ok=$ok exit=${if (ok) 0 else runCatching { p.exitValue() }.getOrNull()}")
             ok
-        }.getOrDefault(false)
+        }.onFailure { AppLog.e("ROOT", "requestRootAccess failed", it) }.getOrDefault(false)
     }
 
     // ---- folders ----
@@ -1332,7 +1555,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
                 ?.directory
         } else null
         root?.let { File(it, relative).absolutePath }
-    } catch (_: Exception) { null }
+    } catch (e: Exception) { AppLog.w("FS", "pathOfTree failed for $uri: ${e.message}"); null }
 
     fun folderLabel(path: String?): String = when {
         path == null || path == engine.workspace.absolutePath -> tr("Папка приложения", "App folder")
@@ -1356,7 +1579,7 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
 
     fun allProjects(): List<File> {
         val list = LinkedHashMap<String, File>()
-        fun add(f: File) { list.putIfAbsent(f.absolutePath, f) }
+        fun add(f: File) { if (f.absolutePath !in prefs.hiddenProjects) list.putIfAbsent(f.absolutePath, f) }
         add(engine.workspace)
         if (prefs.folder.isNotBlank()) add(File(prefs.folder))
         prefs.projects.forEach { add(File(it)) }
@@ -1366,20 +1589,25 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
 
     fun addProject(dir: File) {
         val path = dir.absolutePath
-        if (path !in prefs.projects && path != engine.workspace.absolutePath) {
-            update { it.copy(projects = it.projects + path) }
+        if (path != engine.workspace.absolutePath) {
+            update { it.copy(projects = (it.projects + path).distinct(), hiddenProjects = it.hiddenProjects - path) }
         }
     }
 
     fun removeProject(path: String) {
-        update { it.copy(projects = it.projects - path) }
+        if (path == engine.workspace.absolutePath) return
+        update { it.copy(projects = it.projects - path, hiddenProjects = (it.hiddenProjects + path).distinct(),
+            folder = if (it.folder == path) "" else it.folder) }
+        if (draft(null).folder == path) { draft(null).folder = ""; saveDraft(null) }
         if (activeProject == path) activeProject = null
     }
 
     fun newSessionIn(directory: String) {
-        openSession(null)
+        AppLog.i("NAV", "newSessionIn($directory) prevOpen=$open")
         activeProject = directory
         draft(null).folder = directory
+        saveDraft(null)
+        openSession(null)
     }
 
     // ---- opencode's own files ----
@@ -1387,10 +1615,40 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     val configFile get() = File(engine.config, "opencode.json")
     val rulesFile get() = File(engine.config, "AGENTS.md")
 
+    private suspend fun writeConfig(text: String) = withContext(Dispatchers.IO) {
+        engine.config.mkdirs()
+        val temp = File.createTempFile(".opencode-", ".tmp", engine.config)
+        try {
+            temp.writeText(text)
+            java.nio.file.Files.move(temp.toPath(), configFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
+        cacheLock.withLock { modelsCache.delete() }
+    }
+
+    internal suspend fun editConfig(providerChange: Boolean = false, edit: (JSONObject) -> Unit) {
+        viewModelScope.async {
+            configLock.withLock {
+                val config = readConfig()
+                edit(config)
+                writeConfig(config.toString(2))
+                configRevision++
+                if (providerChange) {
+                    applyCatalog(config, integrations, null, null)
+                    reloadPending = true
+                    providerChanges.trySend(Unit)
+                }
+            }
+            if (!providerChange) reload()
+        }.await()
+    }
+
     suspend fun saveConfig(text: String) {
         if (text.isNotBlank()) JSONObject(text.lines().filterNot { it.trimStart().startsWith("//") }.joinToString("\n"))
-        withContext(Dispatchers.IO) { engine.config.mkdirs(); configFile.writeText(text) }
-        reload()
+        viewModelScope.async {
+            configLock.withLock { writeConfig(text); configRevision++ }
+            reload()
+        }.await()
     }
 
     suspend fun saveRules(text: String) {
@@ -1398,8 +1656,14 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
         reload()
     }
 
+    private suspend fun reloadEngine() {
+        reloadLock.withLock { api.post("/api/location/reload") }
+    }
+
     suspend fun reload() {
-        api.post("/api/location/reload")
+        val revision = configRevision
+        try { reloadEngine() }
+        finally { if (revision == configRevision) reloadPending = false }
         refreshAll()
     }
 
@@ -1432,14 +1696,30 @@ class Brain(private val ctx: Application, private val viewModelScope: CoroutineS
     fun cameraFile(): File = File(ctx.cacheDir, "camera/${UUID.randomUUID()}.jpg").also { it.parentFile!!.mkdirs() }
     fun cameraUri(file: File): Uri = androidx.core.content.FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
 
-    suspend fun cacheSize(): Long = withContext(Dispatchers.IO) {
-        (File(ctx.cacheDir, "attachments").walkTopDown().filter { it.isFile }.sumOf { it.length() } +
-            File(ctx.filesDir, "media").walkTopDown().filter { it.isFile }.sumOf { it.length() })
+    private fun savedAttachments() = com.opencode.data.savedDraftFiles(ctx.getSharedPreferences("drafts", 0).all.values)
+
+    private suspend fun attachmentCache(): Sequence<File> {
+        val liveFiles = withContext(Dispatchers.Main.immediate) {
+            drafts.values.flatMap { it.files } +
+                queue.values.flatten().flatMap { item ->
+                    item.optJSONObject("payload")?.optJSONArray("files").objects()
+                        .mapNotNull { it.str("uri")?.removePrefix("file://") }
+                }
+        }
+        val protected = savedAttachments() + liveFiles
+        return sequenceOf(File(ctx.cacheDir, "attachments"), File(ctx.filesDir, "media"))
+            .flatMap { it.walkBottomUp() }.filter { it.absolutePath !in protected }
     }
+
+    suspend fun cacheSize(): Long = withContext(Dispatchers.IO) {
+        attachmentCache().filter { it.isFile }.sumOf { it.length() }
+    }
+
     suspend fun clearAttachmentCache() {
+        history.clear()
         withContext(Dispatchers.IO) {
-            File(ctx.cacheDir, "attachments").deleteRecursively()
-            File(ctx.filesDir, "media").deleteRecursively()
+            // Non-empty directories containing drafts survive a non-recursive delete.
+            attachmentCache().forEach { it.delete() }
         }
         open?.let { loadMessages(it) }
     }

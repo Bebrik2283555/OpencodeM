@@ -28,8 +28,8 @@ fun BackupScreen(brain: Brain, back: () -> Unit) {
     val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { restore = it }
     Page(tr("Данные", "Data"), back) { mod ->
         Column(mod.padding(24.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(tr("Копия включает чаты с вложениями, конфигурацию, правила, агентов, команды и скиллы. Модели, Alpine и отдельное хранилище авторизации провайдеров не входят.",
-                "Includes chats with attachments, configuration, rules, agents, commands and skills. Models, Alpine and provider credential storage are excluded."))
+            Text(tr("Копия включает чаты с вложениями, конфигурацию, правила, агентов, команды и скиллы. Модели, Alpine и отдельное хранилище авторизации провайдеров не входят. Ключи, записанные в opencode.json, попадут в архив. Храните его в надёжном месте.",
+                "Includes chats with attachments, configuration, rules, agents, commands and skills. Models, Alpine and provider credential storage are excluded. Keys stored in opencode.json are included. Keep the archive private."))
             OutlinedButton({ save.launch("OpencodeM-backup.zip") }, enabled = !busy) { Text(tr("Экспортировать", "Export")) }
             OutlinedButton({ load.launch(arrayOf("application/zip", "application/octet-stream")) }, enabled = !busy) { Text(tr("Восстановить", "Restore")) }
             HorizontalDivider()

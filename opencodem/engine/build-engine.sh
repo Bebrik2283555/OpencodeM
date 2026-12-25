@@ -6,7 +6,7 @@
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 BUN_VERSION=1.4.4
-OPENCODE_TAG=v2.2.5
+OPENCODE_TAG=v2.6.7
 cd "$here"
 mkdir -p dl
 fetch() {
@@ -26,10 +26,14 @@ if [ ! -d opencode ]; then
     # the arm64 builds of opencode's native helpers, as its own build fetches them
     (cd opencode/packages/cli && bun install --os="*" --cpu="*" --libc="*" @opentui/core@$(bun -e 'console.log(require("./package.json").dependencies["@opentui/core"])') @opencode/pty@$(bun -e 'console.log(require("./package.json").dependencies["@opencode/pty"])'))
 fi
+# Bun cross-compilation can embed the host's absolute __filename in Effect's
+# HTTP shim. Its require is only used for node:http and node:https.
+find opencode/node_modules/.bun -path '*/@effect/platform-node/dist/internal/http.js' -type f \
+    -exec sed -i 's@createRequire(typeof __filename === "string" ? __filename : import.meta.url)@createRequire("/$bunfs/root/opencode")@' {} +
 cd opencode/packages/cli
 MARGY_BUN_EXECUTABLE="$here/bun-android/bun-linux-aarch64-android/bun" OPENCODE_TARGET=linux-arm64 \
     OPENCODE_CHANNEL=latest OPENCODE_VERSION="${OPENCODE_TAG#v}" \
-    bun run script/build.ts --skip-install --skip-web-ui --outdir="$here/out"
+    bun run script/build.ts --skip-install --skip-web-ui --skip-ripgrep --outdir="$here/out"
 mkdir -p "$here/../app/src/main/jniLibs/arm64-v8a"
 cp "$here/out/cli-linux-arm64/bin/opencode" "$here/../app/src/main/jniLibs/arm64-v8a/libopencode.so"
 ls -la "$here/../app/src/main/jniLibs/arm64-v8a/libopencode.so"

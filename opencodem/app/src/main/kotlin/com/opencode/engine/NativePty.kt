@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -30,9 +31,22 @@ class TerminalSession(val title: String, shell: String, directory: String, env: 
         private set
     private val handle = NativePty.open(shell, directory, env.map { "${it.key}=${it.value}" }.toTypedArray())
     private val fd = ParcelFileDescriptor.adoptFd(handle[0])
-    private val input = ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(fd.fileDescriptor)).reader()
+    private val source = ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(fd.fileDescriptor))
+    private val input = source.reader()
     private val writer = ParcelFileDescriptor.AutoCloseOutputStream(ParcelFileDescriptor.dup(fd.fileDescriptor))
+    private val keystrokes = Channel<String>(Channel.UNLIMITED)
     init {
+        // Never dispatch individual keystrokes to competing IO workers.
+        scope.launch(Dispatchers.IO) {
+            try {
+                for (text in keystrokes) writer.write(text.toByteArray())
+            } catch (_: java.io.IOException) {
+                // The shell may close the PTY while input is queued.
+            } finally {
+                keystrokes.cancel()
+                runCatching { writer.close() }
+            }
+        }
         scope.launch(Dispatchers.IO) {
             try {
                 val buffer = CharArray(4096)
@@ -64,6 +78,7 @@ class TerminalSession(val title: String, shell: String, directory: String, env: 
         }
         scope.launch(Dispatchers.IO) {
             val exit = NativePty.wait(handle[1])
+            keystrokes.cancel()
             withContext(Dispatchers.Main) {
                 running = false
                 val msg = "\r\n[exit $exit]\r\n"
@@ -72,7 +87,18 @@ class TerminalSession(val title: String, shell: String, directory: String, env: 
             }
         }
     }
-    fun write(text: String) { if (running && text.length <= 16384) scope.launch(Dispatchers.IO) { runCatching { writer.write(text.toByteArray()); writer.flush() } } }
+    fun write(text: String) {
+        if (running && text.isNotEmpty()) keystrokes.trySend(text)
+    }
     fun resize(cols: Int, rows: Int) { if (running) NativePty.resize(handle[0], cols, rows) }
-    fun close() { if (running) NativePty.kill(handle[1]); runCatching { input.close() }; runCatching { writer.close() }; runCatching { fd.close() } }
+    fun close() {
+        keystrokes.cancel()
+        if (running) NativePty.kill(handle[1])
+        running = false
+        // A root chroot can outlive kill(). Closing the Reader here waits for its
+        // lock held by read(). Close the underlying PTY instead to interrupt read.
+        runCatching { fd.close() }
+        runCatching { writer.close() }
+        runCatching { source.close() }
+    }
 }

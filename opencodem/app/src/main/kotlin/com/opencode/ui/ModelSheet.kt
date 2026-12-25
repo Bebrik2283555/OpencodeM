@@ -55,7 +55,7 @@ fun price(v: Double) = "$" + if (v == v.toLong().toDouble()) v.toLong().toString
 @Composable
 fun ModelSheet(brain: Brain, close: () -> Unit) {
     LaunchedEffect(Unit) {
-        runCatching { brain.loadProviders(allModels = true) }
+        runCatching { brain.loadProviders() }
             .onFailure { if (it !is kotlinx.coroutines.CancellationException) brain.notice = it.message }
     }
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)

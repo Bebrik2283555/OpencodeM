@@ -61,6 +61,7 @@ fun ProjectsScreen(brain: Brain, back: () -> Unit) {
         LazyColumn(mod.navigationBarsPadding().padding(vertical = 8.dp)) {
             items(projects, key = { it.absolutePath }) { dir ->
                 val isCurrent = dir.absolutePath == currentDir
+                val isDefault = dir.absolutePath == brain.folder().absolutePath
                 val chatCount = brain.sessions.count { it.directory == dir.absolutePath }
                 var menu by remember { mutableStateOf(false) }
 
@@ -122,6 +123,10 @@ fun ProjectsScreen(brain: Brain, back: () -> Unit) {
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(top = 2.dp),
                             )
+                            if (isDefault) {
+                                Text(tr("По умолчанию", "Default"), color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelMedium)
+                            }
                             if (chatCount > 0) {
                                 Text(
                                     tr("Чатов: $chatCount", "Chats: $chatCount"),
@@ -145,6 +150,7 @@ fun ProjectsScreen(brain: Brain, back: () -> Unit) {
                                 )
                                 DropdownMenuItem(
                                     text = { Text(tr("Сделать по умолчанию", "Set as default")) },
+                                    enabled = !isDefault,
                                     leadingIcon = { Icon(Icons.Outlined.CheckCircle, null) },
                                     onClick = {
                                         menu = false
@@ -222,7 +228,10 @@ fun ProjectsScreen(brain: Brain, back: () -> Unit) {
                 TextButton(
                     onClick = {
                         val clean = name.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                        if (clean.isBlank()) return@TextButton
+                        if (clean in listOf("", ".", "..")) {
+                            problem = tr("Укажите имя проекта", "Enter a project name")
+                            return@TextButton
+                        }
                         scope.launch {
                             try {
                                 val target = File(brain.engine.workspace, clean)
@@ -475,8 +484,21 @@ fun ContextScreen(brain: Brain, back: () -> Unit) {
     val id = brain.open
     val scope = rememberCoroutineScope()
     var problem by remember { mutableStateOf<String?>(null) }
-    var staged by remember { mutableStateOf(false) }
-    fun work(block: suspend () -> Unit) { scope.launch { runCatching { block() }.onFailure { problem = it.message } } }
+    var staged by remember(id) { mutableStateOf(brain.session(id)?.revertMessage != null) }
+    var working by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    fun work(block: suspend () -> Unit) {
+        if (working) return
+        working = true; problem = null; status = null
+        scope.launch { try { block() } catch (e: Exception) { problem = e.message } finally { working = false } }
+    }
+    if (staged && id != null) AlertDialog(
+        onDismissRequest = {},
+        title = { Text(tr("Откат подготовлен", "Revert staged")) },
+        text = { Text(tr("Подтвердить возврат к выбранному сообщению?", "Confirm rollback to the selected message?")) },
+        confirmButton = { TextButton({ work { brain.commitRevert(id); staged = false; status = tr("Откат применён", "Revert applied") } }, enabled = !working) { Text(tr("Подтвердить", "Commit")) } },
+        dismissButton = { TextButton({ work { brain.clearRevert(id); staged = false; status = tr("Откат отменён", "Revert undone") } }, enabled = !working) { Text(tr("Отменить", "Undo")) } }
+    )
     Page(tr("Контекст и история", "Context and history"), back) { mod ->
         LazyColumn(mod.navigationBarsPadding()) {
             item {
@@ -502,10 +524,12 @@ fun ContextScreen(brain: Brain, back: () -> Unit) {
                         Text(tr("Стоимость (200 сообщ.): $${String.format(java.util.Locale.US, "%.4f", sessionCost)}", "Cost (last 200): $${String.format(java.util.Locale.US, "%.4f", sessionCost)}"),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    status?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
                     if (staged && id != null) {
                         Text(tr("Откат подготовлен. Подтвердите или отмените.", "Revert staged. Confirm or undo."))
-                        Row { TextButton({ work { brain.commitRevert(id); staged = false } }) { Text(tr("Подтвердить", "Commit")) }
-                            TextButton({ work { brain.clearRevert(id); staged = false } }) { Text(tr("Отменить откат", "Undo revert")) } }
+                        Row { TextButton({ work { brain.commitRevert(id); staged = false; status = tr("Откат применён", "Revert applied") } }) { Text(tr("Подтвердить", "Commit")) }
+                            TextButton({ work { brain.clearRevert(id); staged = false; status = tr("Откат отменён", "Revert undone") } }) { Text(tr("Отменить откат", "Undo revert")) } }
                     }
                     problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     HorizontalDivider(Modifier.padding(top = 8.dp))
@@ -515,7 +539,7 @@ fun ContextScreen(brain: Brain, back: () -> Unit) {
             }
             items(brain.messages.filter { it.user }, key = { it.id }) { message ->
                 ListItem(headlineContent = { Text(message.text, maxLines = 3) }, trailingContent = {
-                    TextButton({ if (id != null) work { brain.stageRevert(id, message.id); staged = true } }, enabled = id != null && brain.busy[id] != true) {
+                    TextButton({ if (id != null) work { brain.stageRevert(id, message.id); staged = true } }, enabled = id != null && brain.busy[id] != true && !working) {
                         Text(tr("Откат", "Revert"))
                     }
                 })

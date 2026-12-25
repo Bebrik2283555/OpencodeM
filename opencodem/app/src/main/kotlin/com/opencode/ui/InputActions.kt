@@ -64,7 +64,7 @@ fun AgentChip(brain: Brain) {
     Box {
         TextButton({ menu = true }, contentPadding = PaddingValues(horizontal = 8.dp)) {
             Icon(Icons.Outlined.SmartToy, null, Modifier.size(16.dp))
-            Text(when (selected) { "build" -> "Build"; "plan" -> "Plan"; "chat" -> tr("Чат", "Chat"); else -> selected },
+            Text(when (selected) { "build" -> "Build"; "plan" -> "Plan"; "chat" -> "Chat"; else -> selected },
                 Modifier.padding(start = 5.dp), maxLines = 1)
         }
         DropdownMenu(menu, { menu = false }) {

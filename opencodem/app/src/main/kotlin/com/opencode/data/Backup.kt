@@ -2,6 +2,7 @@ package com.opencode.data
 
 import android.content.Context
 import android.net.Uri
+import com.opencode.AppLog
 import com.opencode.Brain
 import com.opencode.tr
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,7 @@ import java.util.zip.ZipOutputStream
 class Backup(private val context: Context, private val brain: Brain) {
     suspend fun export(uri: Uri) = withContext(Dispatchers.IO) {
         val chats = brain.api.get("/api/session?limit=10000").getJSONArray("data").objects()
+        AppLog.i("BACKUP", "export started chats=${chats.size}")
         ZipOutputStream(context.contentResolver.openOutputStream(uri, "wt")!!).use { zip ->
             fun put(name: String, bytes: ByteArray) { zip.putNextEntry(ZipEntry(name)); zip.write(bytes); zip.closeEntry() }
             put("margy-backup.json", jsonOf("version" to 1).toString().toByteArray())
@@ -86,6 +88,7 @@ class Backup(private val context: Context, private val brain: Brain) {
                 brain.reload()
                 if (preferences != null) { brain.update { preferences }; brain.restart() }
             } catch (e: Exception) {
+                AppLog.e("BACKUP", "restore failed, rolling back config", e)
                 withContext(NonCancellable + Dispatchers.IO) {
                     for ((out, bytes) in originals) if (bytes == null) out.delete() else out.writeBytes(bytes)
                 }

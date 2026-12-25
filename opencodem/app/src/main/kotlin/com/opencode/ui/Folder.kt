@@ -193,7 +193,10 @@ fun FolderDialog(brain: Brain, sessionID: String? = null, forNewChat: Boolean = 
                 scope.launch {
                     val folder = if (isNew) {
                         val clean = newName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                        if (clean.isBlank()) return@launch
+                        if (clean in listOf("", ".", "..")) {
+                            problem = tr("Укажите имя проекта", "Enter a project name")
+                            return@launch
+                        }
                         val targetDir = File(brain.engine.workspace, clean)
                         withContext(Dispatchers.IO) {
                             if (!targetDir.exists()) targetDir.mkdirs()
@@ -213,10 +216,11 @@ fun FolderDialog(brain: Brain, sessionID: String? = null, forNewChat: Boolean = 
                     }
                     working = true
                     try {
-                        brain.activeProject = folder
+                        if (sessionID == null) brain.activeProject = folder
                         if (sessionID == null && forNewChat) {
                             brain.draft().folder = folder
                             brain.saveDraft()
+                            brain.refreshLocation()
                         } else if (sessionID == null) {
                             brain.update { it.copy(folder = folder) }
                         } else brain.moveSession(sessionID, folder)

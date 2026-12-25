@@ -102,6 +102,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.opencode.AppLog
 import com.opencode.Brain
 import com.opencode.data.Message
 import com.opencode.data.Part
@@ -153,18 +154,25 @@ fun ChatScreen(brain: Brain, openDrawer: () -> Unit) {
         }
     }
 
-    LaunchedEffect(brain.shared) {
-        val s = brain.shared ?: return@LaunchedEffect
-        text = s.first
-        pictures.addAll(s.second)
-        brain.shared = null
-        brain.saveDraft(id)
-    }
-
-    val isCompacted = brain.messages.any { it.role == "compaction" }
+    val isCompacted = brain.messages.any { it.role == "compaction" && it.done }
     val totalIn = brain.currentContextTokens()
     val maxContext = model?.context?.takeIf { it > 0 } ?: 128_000L
     val ctxPercent = if (maxContext > 0 && totalIn > 0) ((totalIn.toFloat() / maxContext) * 100).toInt().coerceAtLeast(1) else 0
+    val shown = brain.shown()
+    val shownCount = shown.size
+    val uiMode = when {
+        !brain.ready -> "Starting(err=${brain.engineError != null})"
+        id == null -> "Welcome(open=null)"
+        shownCount == 0 && brain.historyLoading -> "Loading(open=$id)"
+        shownCount == 0 -> "Welcome(empty open=$id)"
+        else -> "Timeline(open=$id count=$shownCount)"
+    }
+    LaunchedEffect(uiMode, id) {
+        AppLog.i("UI", "ChatScreen view=$uiMode ready=${brain.ready} startupChat=${brain.prefs.startupChat} lastSession=${brain.prefs.lastSession} model=${model?.ref}")
+    }
+    LaunchedEffect(brain.notice) {
+        brain.notice?.let { AppLog.w("UI", "Notice dialog: $it") }
+    }
 
     Column(Modifier.fillMaxSize()) {
         CenterAlignedTopAppBar(
@@ -312,9 +320,9 @@ fun ChatScreen(brain: Brain, openDrawer: () -> Unit) {
 
         CompositionLocalProvider(LocalUriHandler provides chatUriHandler) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                val shown = brain.shown()
                 when {
                     !brain.ready -> Starting(brain)
+                    id != null && shown.isEmpty() && brain.historyLoading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                     id == null || shown.isEmpty() -> Welcome(brain)
                     else -> {
                         val lastAnswer = shown.lastOrNull { it.role == "assistant" }?.id
@@ -367,7 +375,7 @@ fun ChatScreen(brain: Brain, openDrawer: () -> Unit) {
                 editing = editing,
                 cancelEdit = { editing = null; text = "" },
                 running = running,
-                onPick = { uris -> scope.launch { try { for (u in uris) pictures += brain.importAttachment(u); brain.saveDraft(id) }
+                onPick = { uris -> scope.launch { try { for (u in uris) { pictures += brain.importAttachment(u); brain.saveDraft(id) } }
                     catch (e: Exception) { brain.notice = e.message ?: e.toString() } } },
                 send = {
                     follow = true
@@ -579,8 +587,8 @@ private fun CompactionCard(m: Message) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Compress, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                 Column(Modifier.padding(start = 10.dp).weight(1f)) {
-                    Text(tr("Контекст сжат", "Context compacted"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text(tr("Предыдущие сообщения сохранены в памяти", "Previous messages saved to memory"),
+                    Text(when { m.error != null -> tr("Ошибка сжатия", "Compaction failed"); !m.done -> tr("Сжатие…", "Compacting…"); else -> tr("Контекст сжат", "Context compacted") }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(m.error ?: if (m.done) tr("Предыдущие сообщения сохранены в памяти", "Previous messages saved to memory") else tr("Сжатие контекста модели", "Compacting model context"),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -770,12 +778,12 @@ private fun Composer(
                                 payload.optJSONArray("files").objects().forEach { f ->
                                     f.str("uri")?.removePrefix("file://")?.takeIf { it.startsWith("/") }?.let { pictures.add(it) }
                                 }
-                                val draft = brain.draft()
+                                val draft = brain.draft(id)
                                 draft.skills.clear()
                                 payload.optJSONArray("skills").objects().forEach { s -> s.str("id")?.let { draft.skills.add(it) } }
                                 draft.agents.clear()
                                 payload.optJSONArray("agents").objects().forEach { a -> a.str("name")?.let { draft.agents.add(it) } }
-                                brain.saveDraft()
+                                brain.saveDraft(id)
                             }
                         }
                     }, modifier = Modifier.size(24.dp)) {
@@ -813,7 +821,7 @@ private fun Composer(
                     for (p in pictures.toList()) Box {
                         AttachmentPreview(p, 64)
                         Surface(color = Color.Black.copy(alpha = 0.55f), shape = CircleShape,
-                            modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).size(20.dp).clip(CircleShape).clickable { pictures.remove(p) }) {
+                            modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).size(20.dp).clip(CircleShape).clickable { pictures.remove(p); brain.saveDraft(id) }) {
                             Icon(Icons.Outlined.Close, null, tint = Color.White, modifier = Modifier.padding(3.dp))
                         }
                     }

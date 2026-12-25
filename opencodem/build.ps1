@@ -3,9 +3,19 @@ $ErrorActionPreference = 'Stop'
 if (!$env:JAVA_HOME) {
     $env:JAVA_HOME = (Get-ChildItem "$HOME\.jdks\17" -Directory | Select-Object -First 1).FullName
 }
-if (!$env:ANDROID_HOME) { $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk" }
+if (!$env:ANDROID_HOME) {
+    if (Test-Path "A:\cache_compils\android-sdk") {
+        $env:ANDROID_HOME = "A:\cache_compils\android-sdk"
+    } else {
+        $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+    }
+}
+if (!$env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME }
+if (!$env:GRADLE_USER_HOME -and (Test-Path "A:\cache_compils\gradle")) {
+    $env:GRADLE_USER_HOME = "A:\cache_compils\gradle"
+}
 if (!$Gradle) {
-    $Gradle = (Get-ChildItem "$HOME\.gradle\wrapper\dists\gradle-8*-bin" -Filter gradle.bat -Recurse |
+    $Gradle = (Get-ChildItem "A:\cache_compils\gradle\wrapper\dists\gradle-8*-bin", "$HOME\.gradle\wrapper\dists\gradle-8*-bin" -Filter gradle.bat -Recurse -ErrorAction SilentlyContinue |
         Select-Object -First 1).FullName
 }
 if (!$Gradle -or !(Test-Path "$env:JAVA_HOME\bin\java.exe")) { throw 'JDK 17 and Gradle 8 are required (JAVA_HOME, GRADLE).' }

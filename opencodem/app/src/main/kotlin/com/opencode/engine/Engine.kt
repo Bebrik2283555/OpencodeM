@@ -1,6 +1,7 @@
 package com.opencode.engine
 
 import android.content.Context
+import com.opencode.AppLog
 import com.opencode.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -21,6 +22,8 @@ import java.util.Base64
  */
 class Engine(private val context: Context) {
     private var process: Process? = null
+    @Volatile var version: String? = null
+        private set
     var port = 0
         private set
     val password: String = ByteArray(24).also { SecureRandom().nextBytes(it) }
@@ -58,13 +61,18 @@ class Engine(private val context: Context) {
         "OPENCODE_FLAGS" to "todo",
         // Android has no working inotify backend; the watcher only logs EACCES errors.
         "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER" to "1",
-    )
+    ) + (AppLog.filePath()?.let { mapOf("MARGY_APP_LOG" to it) } ?: emptyMap())
 
     suspend fun start(): Unit = withContext(Dispatchers.IO) {
-        if (running) return@withContext
+        if (running) {
+            AppLog.d("ENGINE", "Engine.start skipped: already running on port=$port")
+            return@withContext
+        }
+        val t0 = System.currentTimeMillis()
         val bin = File(context.applicationInfo.nativeLibraryDir, "libopencode.so")
         if (!bin.exists()) error(tr("opencode отсутствует в приложении: $bin", "opencode is missing from the app: $bin"))
         port = ServerSocket(0).use { it.localPort }
+        AppLog.i("ENGINE", "Engine.start port=$port overlayPort=${PhoneOverlayManager.port} workspace=${workspace.absolutePath}")
         for (d in listOf(home, workspace, tmp, config)) d.mkdirs()
         runtimes.deleteRecursively()
         runtimes.mkdirs()
@@ -76,7 +84,7 @@ class Engine(private val context: Context) {
             runCatching {
                 java.nio.file.Files.createSymbolicLink(File(runtimes, name).toPath(),
                     File(context.applicationInfo.nativeLibraryDir, "libmcp-runtime.so").toPath())
-            }
+            }.onFailure { AppLog.w("ENGINE", "Symlink failed for $name: ${it.message}") }
         }
         beforeStart()
         if (log.length() > 5L * 1024 * 1024) log.writeText("")
@@ -84,19 +92,31 @@ class Engine(private val context: Context) {
             .directory(workspace)
             .redirectErrorStream(true)
             .redirectOutput(log)
-        pb.environment().putAll(baseEnv() + extraEnv() + ("OPENCODE_PASSWORD" to password))
+        val extra = extraEnv()
+        pb.environment().putAll(baseEnv() + extra + ("OPENCODE_PASSWORD" to password))
+        if (extra["MARGY_PHONE_CONTROL"] == "true") pb.environment().putAll(PhoneOverlayManager.startIpcServer())
         process = pb.start()
         try {
             // Ready once it answers; a first start sets up its database and takes a few seconds.
             val deadline = System.currentTimeMillis() + 60_000
             while (System.currentTimeMillis() < deadline) {
-                if (!running) error(tr("opencode остановился: ", "opencode stopped: ") + tailOf(log, 1500))
-                if (ping()) return@withContext
+                if (!running) {
+                    val tail = tailOf(log, 1500)
+                    AppLog.e("ENGINE", "opencode exited prematurely after ${System.currentTimeMillis() - t0}ms: $tail")
+                    error(tr("opencode остановился: ", "opencode stopped: ") + tail)
+                }
+                if (ping()) {
+                    AppLog.i("ENGINE", "Engine ready on port=$port in ${System.currentTimeMillis() - t0}ms")
+                    return@withContext
+                }
                 delay(250)
             }
-            error(tr("opencode не запустился за минуту: ", "opencode didn't start in a minute: ") + tailOf(log, 1500))
+            val tail = tailOf(log, 1500)
+            AppLog.e("ENGINE", "Engine timed out waiting for /api/info after 60s: $tail")
+            error(tr("opencode не запустился за минуту: ", "opencode didn't start in a minute: ") + tail)
         } catch (e: kotlinx.coroutines.CancellationException) {
             // the caller gave up (restart/close): do not leave a server nobody owns
+            AppLog.w("ENGINE", "Engine.start cancelled after ${System.currentTimeMillis() - t0}ms")
             process?.destroy()
             throw e
         }
@@ -107,16 +127,24 @@ class Engine(private val context: Context) {
         c.connectTimeout = 500
         c.readTimeout = 2000
         c.setRequestProperty("Authorization", auth())
-        try { c.responseCode == 200 } finally { c.disconnect() }
+        try {
+            if (c.responseCode != 200) false
+            else {
+                version = runCatching { org.json.JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optString("version").takeIf { it.isNotBlank() } }.getOrNull()
+                true
+            }
+        } finally { c.disconnect() }
     }.getOrDefault(false)
 
     fun auth() = "Basic " + Base64.getEncoder().encodeToString("opencode:$password".toByteArray())
 
     fun stop() {
         val p = process ?: return
+        AppLog.i("ENGINE", "Engine.stop port=$port alive=${p.isAlive}")
         p.destroy()
         val exited = runCatching { p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
         if (!exited && p.isAlive) {
+            AppLog.w("ENGINE", "Engine.stop forcing kill after 2s")
             runCatching { p.destroyForcibly()?.waitFor(1, java.util.concurrent.TimeUnit.SECONDS) }
         }
         process = null

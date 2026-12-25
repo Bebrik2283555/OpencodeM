@@ -2,11 +2,11 @@
 
 # OpencodeM
 
-**An AI-powered development client for Android with the real [opencode 2.2.5](https://opencode.ai) inside.**
+**An AI-powered development client for Android with the real [opencode 2.6.7](https://opencode.ai) inside.**
 
 **[English](README.md)** | [Русский](README.ru.md)
 
-[![Release](https://img.shields.io/badge/release-v1.0-blue.svg?style=flat-square)](https://github.com)
+[![Release](https://img.shields.io/badge/release-v1.1-blue.svg?style=flat-square)](https://github.com/Bebrik2283555/OpencodeM/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Android%209%2B%20%7C%20arm64--v8a-brightgreen.svg?style=flat-square)](https://developer.android.com)
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
 
@@ -14,7 +14,7 @@
 
 ---
 
-OpencodeM is a native Android client for [opencode](https://github.com/anomalyco/opencode). Rather than just being an API frontend, the app runs the real **opencode 2.2.5** engine locally on your phone (compiled with Bun for Android) and communicates with it over its local HTTP and SSE API. Everything that works in opencode on desktop works directly on your phone.
+OpencodeM is a native Android client for [opencode](https://github.com/anomalyco/opencode). Rather than just being an API frontend, the app runs the real **opencode 2.6.7** engine locally on your phone (compiled with Bun for Android) and communicates with it over its local HTTP and SSE API. Everything that works in opencode on desktop works directly on your phone.
 
 > [!NOTE]
 > **Architecture: `arm64-v8a` only**  
@@ -22,9 +22,10 @@ OpencodeM is a native Android client for [opencode](https://github.com/anomalyco
 
 ---
 
-## ✨ Features in 1.0
+## ✨ Features in 1.1
 
-- **Real Opencode 2.2.5 Engine:** Full autonomous AI coding agent with tools, file system access, terminal execution, and subagents.
+- **Phone control** supports Unicode text and multi-step actions. After the model finishes, OpencodeM returns to the originating chat.
+- **Real Opencode 2.6.7 Engine:** Full autonomous AI coding agent with tools, file system access, terminal execution, and subagents.
 - **Root & Non-Root Support:**
   - Works out of the box on non-rooted devices via PRoot.
   - Full root support with **KernelSU**, **APatch**, and **Magisk** (includes interactive root pre-authorization prompts).
@@ -71,7 +72,7 @@ cd opencodem
 ./build.sh
 ```
 
-The signed release APK will be generated at `out/OpencodeM-1.0.apk` and copied to the project root.
+The signed release APK will be generated at `out/OpencodeM-1.1.apk` and copied to the project root.
 
 ---
 

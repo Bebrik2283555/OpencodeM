@@ -2,6 +2,7 @@ package com.opencode.engine
 
 import android.app.ActivityManager
 import android.content.Context
+import com.opencode.AppLog
 import com.opencode.data.jsonOf
 import com.opencode.tr
 import androidx.compose.runtime.getValue
@@ -200,6 +201,7 @@ class Local(private val context: Context) {
             "--host", "127.0.0.1", "--port", port.toString(), "--no-webui", "--jinja", "-c", context.toString(),
             "-np", "1", "-b", "64", "-ub", "32")
         args += listOf("-t", (if (threads > 0) threads else bigCores()).toString())
+        AppLog.i("LOCAL", "llama-server starting port=$port ctx=$context bin=${args[0]}")
         val pb = ProcessBuilder(args).directory(dir).redirectErrorStream(true).redirectOutput(log)
         pb.environment()["TMPDIR"] = tmp.absolutePath
         pb.environment()["HOME"] = tmp.absolutePath
@@ -214,7 +216,10 @@ class Local(private val context: Context) {
                     c.readTimeout = 500
                     try { c.responseCode == 200 } finally { c.disconnect() }
                 }.getOrDefault(false)
-                if (healthy) return@withContext
+                if (healthy) {
+                    AppLog.i("LOCAL", "llama-server healthy on port=$port")
+                    return@withContext
+                }
                 delay(200)
             }
             error(tr("llama-server не запустился за 20 секунд", "llama-server did not start in 20 seconds"))
@@ -224,6 +229,7 @@ class Local(private val context: Context) {
         } catch (e: Exception) {
             checkError()
             val message = error ?: e.message ?: e.toString()
+            AppLog.e("LOCAL", "llama-server failed: $message", e)
             stop()
             error(message)
         }

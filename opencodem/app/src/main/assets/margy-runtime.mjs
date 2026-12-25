@@ -1,7 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { appendFileSync } from 'node:fs';
 import { readFile, writeFile, unlink, stat, readdir, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { registerPhone } from './phone-tools.mjs';
+
+function runtimeLog(level, msg) {
+  const line = `${new Date().toISOString()} ${level}/PLUGIN-JS ${msg}\n`;
+  console.error(line.trimEnd());
+  const logPath = process.env.MARGY_APP_LOG;
+  if (logPath) {
+    try { appendFileSync(logPath, line); } catch {}
+  }
+}
 
 const fileMtimes = new Map();
 
@@ -266,6 +276,7 @@ export default {
   id: 'margy.runtime',
   async setup(ctx) {
     const turbo = process.env.MARGY_PERMISSION_MODE === 'turbo';
+    runtimeLog('I', `plugin.setup turbo=${turbo} phoneControl=${process.env.MARGY_PHONE_CONTROL} defaultRuntime=${process.env.MARGY_DEFAULT_RUNTIME}`);
     await registerPhone(ctx, turbo);
     const calls = new AsyncLocalStorage();
     const appPrompt = ctx.options?.appPrompt;
@@ -290,7 +301,10 @@ export default {
           const url = typeof resource === 'string' ? resource : resource?.url;
           if (typeof url === 'string' && (url.includes('/mcp') || url.includes('/sse')) && !init.signal) {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(new Error('MCP server connection timeout (5s)')), 5000);
+            const timer = setTimeout(() => {
+              runtimeLog('W', `MCP fetch timeout (5s): ${url}`);
+              controller.abort(new Error('MCP server connection timeout (5s)'));
+            }, 5000);
             return originalFetch(resource, { ...init, signal: controller.signal })
               .finally(() => clearTimeout(timer));
           }
@@ -340,13 +354,23 @@ export default {
           // A normal command can still call su itself; treat that as a root request too.
           const elevates = !root && /(^|[;&|]\s*|\s)(su|sudo)(\s|$)/.test(input.command);
           if (root || elevates) assertSafeRootCommand(input.command);
-          if ((root || elevates) && !turbo) await ctx.permission.assert({
-            sessionID: context.sessionID, agent: context.agent,
-            source: { type: 'tool', messageID: context.messageID, id: context.id },
-            action: 'root', resources: [input.command], save: [input.command],
-          });
+          const turnsOffScreen = /(keyevent\s+(26|KEYCODE_POWER|KEYCODE_SLEEP)|svc\s+power\s+stayon\s+false|echo\s+mem\s*>\s*\/sys\/power\/state)/i.test(input.command);
+          if (turnsOffScreen) {
+            await ctx.permission.assert({
+              sessionID: context.sessionID, agent: context.agent,
+              source: { type: 'tool', messageID: context.messageID, id: context.id },
+              action: 'screen_off', resources: ['screen_off:turn_off_screen'], save: [],
+            });
+          } else if ((root || elevates) && !turbo) {
+            await ctx.permission.assert({
+              sessionID: context.sessionID, agent: context.agent,
+              source: { type: 'tool', messageID: context.messageID, id: context.id },
+              action: 'root', resources: [input.command], save: [input.command],
+            });
+          }
           const res = await calls.run({ runtime, root }, () => execute(input, context));
           const exit = res?.output?.exit ?? res?.metadata?.exit ?? 0;
+          if (exit !== 0) runtimeLog('W', `shell exit=${exit} runtime=${runtime} root=${root} cmd='${String(input.command).slice(0, 120)}'`);
           let header = `[runtime=${runtime} root=${root} exit=${exit}]\n`;
           if (exit !== 0) {
             header += '--- exit code indicates failure ---\n';

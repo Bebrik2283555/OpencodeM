@@ -5,6 +5,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class DraftTest {
+    @Test fun shareKeepsExistingDraftAndProtectsFilesFromCacheCleanup() {
+        val draft = Draft()
+        draft.text = "первый"
+        draft.receiveShare("", listOf("/a"))
+        draft.receiveShare("второй", listOf("/b"))
+        org.junit.Assert.assertEquals("первый\nвторой", draft.text)
+        org.junit.Assert.assertEquals(setOf("/a", "/b"), savedDraftFiles(listOf(draft.json().toString(), "bad")))
+    }
+
     @Test
     fun roundTripKeepsComposerState() {
         val d = Draft(JSONObject("""{"text":"hi","files":["a"],"skills":["s"],"agents":["g"],"folder":"/x"}"""))

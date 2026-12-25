@@ -1,6 +1,7 @@
 package com.opencode.engine
 
 import android.content.Context
+import com.opencode.AppLog
 import com.opencode.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -53,10 +54,12 @@ class Linux(private val context: Context, private val engine: Engine) {
     fun writeResolv(servers: String) {
         if (!installed) return
         runCatching { File(rootfs, "etc/resolv.conf").apply { delete() }.writeText(servers) }
+            .onFailure { AppLog.w("LINUX", "writeResolv failed: ${it.message}") }
     }
 
     /** Downloads the newest minirootfs of the pinned Alpine branch and unpacks it with Android's own tar. */
     suspend fun install(progress: (Long, Long) -> Unit) = installLock.withLock { withContext(Dispatchers.IO) {
+        AppLog.i("LINUX", "Alpine install started")
         installing = true
         try {
         val manifest = URL("$BASE/latest-releases.yaml").openConnection() as HttpURLConnection
@@ -113,6 +116,10 @@ class Linux(private val context: Context, private val engine: Engine) {
         }
         wipe(previous)
         File(rootfs, "root").mkdirs()
+        AppLog.i("LINUX", "Alpine install completed: version=$version")
+        } catch (e: Exception) {
+            AppLog.e("LINUX", "Alpine install failed", e)
+            throw e
         } finally { installing = false }
     } }
 
@@ -154,6 +161,7 @@ class Linux(private val context: Context, private val engine: Engine) {
                 else p.inputStream.bufferedReader().readText()
             }.getOrDefault("")
             if (activeMounts.isNotBlank()) {
+                AppLog.e("LINUX", "Aborting wipe: active bind mounts detected in $activeMounts")
                 android.util.Log.e("OpencodeM", "Aborting wipe: active bind mounts detected in $activeMounts")
                 return
             }

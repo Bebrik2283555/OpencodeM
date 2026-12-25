@@ -22,6 +22,7 @@ out/
 
 # Upstream opencode source checkout (kept local or as submodule)
 opencode-dev/
+opencode-2.6.7-source/
 
 # OS and Editor junk
 .DS_Store

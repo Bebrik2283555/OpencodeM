@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import com.opencode.AppLog
 import com.opencode.Brain
 import com.opencode.R
 import com.opencode.tr
@@ -35,21 +36,26 @@ class EngineService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLog.init(applicationContext)
+        AppLog.i("SERVICE", "EngineService.onCreate")
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "OpencodeM", NotificationManager.IMPORTANCE_LOW))
         promote(notification(tr("Запуск движка…", "Starting engine…"), null, false))
         brain = Brain(application, scope, ::update)
+        PhoneOverlayManager.init(application, brain)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val id = intent?.getStringExtra("sessionID")
+        AppLog.i("SERVICE", "EngineService.onStartCommand action=${intent?.action} sessionID=$id flags=$flags startId=$startId closed=$closed fg=$foreground engineStopped=${brain.engineStopped} ready=${brain.ready} open=${brain.open}")
         if (closed) { closed = false; foreground = false }
         if (brain.engineStopped) brain.restart()
         if (!foreground) promote(notification(tr("OpencodeM готов", "OpencodeM ready"), brain.open, false))
-        val id = intent?.getStringExtra("sessionID")
         when (intent?.action) {
             STOP -> if (id != null) brain.stopSession(id)
             RESUME -> if (id != null) brain.resumeSession(id)
             CLOSE -> {
+                AppLog.i("SERVICE", "EngineService CLOSE -> stopping engine and foreground")
                 brain.stopEngine()
                 closed = true
                 lastNotice = ""
@@ -103,6 +109,7 @@ class EngineService : Service() {
         }
         val key = "$text:$id:$working"
         if (lastNotice != key) {
+            AppLog.d("SERVICE", "notify: text='$text' id=$id working=$working waiting=$waiting open=${state.open} busy=${state.busy.filterValues { it }.keys}")
             getSystemService(NotificationManager::class.java).notify(2, notification(text, id, working))
             lastNotice = key
         }
@@ -110,10 +117,15 @@ class EngineService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        AppLog.w("SERVICE", "EngineService.onTimeout startId=$startId fgsType=$fgsType open=${if (::brain.isInitialized) brain.open else null}")
         if (::brain.isInitialized) brain.engineTimedOut()
         stopSelf()
     }
-    override fun onDestroy() { if (::brain.isInitialized) brain.close(); super.onDestroy() }
+    override fun onDestroy() {
+        AppLog.i("SERVICE", "EngineService.onDestroy")
+        if (::brain.isInitialized) brain.close()
+        super.onDestroy()
+    }
 
     companion object {
         const val CHANNEL = "work"

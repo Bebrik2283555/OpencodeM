@@ -1,6 +1,7 @@
 package com.opencode.data
 
 import android.content.Context
+import com.opencode.AppLog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -33,7 +34,13 @@ data class Prefs(
     /** Model ids per provider, so disabling one does not move it to the end. */
     val modelOrder: Map<String, List<String>> = emptyMap(),
     val projects: List<String> = emptyList(),
+    val hiddenProjects: List<String> = emptyList(),
+    /** "last" to open previous chat on startup, "new" to open a new chat. */
+    val startupChat: String = "last",
 ) {
+    /** Applied on a launcher entry only. A running service can already have a chat open. */
+    fun launcherChat(current: String? = lastSession): String? = if (startupChat == "new") null else current
+
     fun json() = jsonOf(
         "model" to model,
         "favourites" to JSONArray(favourites),
@@ -53,14 +60,25 @@ data class Prefs(
         "permissionMode" to permissionMode,
         "modelOrder" to JSONObject(modelOrder),
         "projects" to JSONArray(projects),
+        "hiddenProjects" to JSONArray(hiddenProjects),
+        "startupChat" to startupChat,
     )
 
     companion object {
         private fun file(context: Context) = File(context.filesDir, "prefs.json")
 
         fun load(context: Context): Prefs {
-            val o = runCatching { JSONObject(file(context).readText()) }.getOrNull() ?: return Prefs()
-            return from(o)
+            val f = file(context)
+            if (!f.exists()) {
+                AppLog.i("PREFS", "load: prefs.json missing -> defaults (startupChat=last)")
+                return Prefs()
+            }
+            val o = runCatching { JSONObject(f.readText()) }
+                .onFailure { AppLog.e("PREFS", "load: failed to parse ${f.absolutePath}", it) }
+                .getOrNull() ?: return Prefs()
+            return from(o).also {
+                AppLog.i("PREFS", "load: startupChat=${it.startupChat} lastSession=${it.lastSession} model=${it.model} folder='${it.folder}' phoneControl=${it.phoneControl} alpineRoot=${it.alpineRoot} perm=${it.permissionMode} lang=${it.language} theme=${it.theme} projects=${it.projects.size}")
+            }
         }
 
         fun from(o: JSONObject): Prefs {
@@ -85,6 +103,8 @@ data class Prefs(
                     m.keys().asSequence().associateWith { m.optJSONArray(it).strings() }
                 } ?: emptyMap(),
                 projects = o.optJSONArray("projects").strings(),
+                hiddenProjects = o.optJSONArray("hiddenProjects").strings(),
+                startupChat = o.str("startupChat")?.takeIf { it in listOf("last", "new") } ?: "last",
             )
         }
 

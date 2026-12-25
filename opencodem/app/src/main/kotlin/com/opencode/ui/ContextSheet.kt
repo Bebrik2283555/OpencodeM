@@ -71,6 +71,7 @@ fun ContextSheet(brain: Brain, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var compacting by remember { mutableStateOf(false) }
+    var compacted by remember { mutableStateOf(false) }
     var forking by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     var showSummary by remember { mutableStateOf(false) }
@@ -314,7 +315,8 @@ fun ContextSheet(brain: Brain, onDismiss: () -> Unit) {
                         if (id != null && !compacting) {
                             compacting = true
                             scope.launch {
-                                runCatching { brain.compactSession(id) }
+                                compacted = false; problem = null
+                                runCatching { brain.compactSession(id) }.onSuccess { compacted = true }
                                     .onFailure { problem = it.message }
                                 compacting = false
                             }
@@ -390,6 +392,7 @@ fun ContextSheet(brain: Brain, onDismiss: () -> Unit) {
                 }
             }
 
+            if (compacted) Text(tr("Контекст сжат", "Context compacted"), color = MaterialTheme.colorScheme.primary)
             problem?.let {
                 Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }

@@ -1,5 +1,6 @@
 package com.opencode.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -22,12 +24,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Login
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -50,8 +54,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,12 +72,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.opencode.Brain
+import com.opencode.data.CustomModelConfig
+import com.opencode.data.CustomProviderData
 import com.opencode.data.Integration
-import com.opencode.data.multiple
 import com.opencode.data.fieldVisible
-import com.opencode.data.formDefaults
 import com.opencode.data.formAnswer
+import com.opencode.data.formDefaults
+import com.opencode.data.multiple
 import com.opencode.data.objects
 import com.opencode.data.str
 import com.opencode.tr
@@ -135,7 +143,7 @@ fun Modifier.clickableRounded(onClick: () -> Unit) = clip(RoundedCornerShape(22.
 @Composable
 fun ProvidersScreen(brain: Brain, back: () -> Unit) {
     LaunchedEffect(Unit) {
-        runCatching { brain.loadProviders(allModels = true) }
+        runCatching { brain.loadProviders() }
             .onFailure { if (it !is kotlinx.coroutines.CancellationException) brain.notice = it.message }
     }
     var query by remember { mutableStateOf("") }
@@ -149,9 +157,9 @@ fun ProvidersScreen(brain: Brain, back: () -> Unit) {
             if (own.isNotEmpty()) {
                 item { Section(tr("Мои провайдеры", "My providers")) }
                 items(own, key = { "own:" + it.id }) { p ->
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp),
+                    Row(Modifier.fillMaxWidth().clickable { brain.screens.add("provider:${p.id}") }.padding(horizontal = 24.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f).clickable { brain.screens.add("provider:${p.id}") }) {
+                        Column(Modifier.weight(1f)) {
                             Text(p.name, style = MaterialTheme.typography.bodyLarge)
                             Text(p.id, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -203,7 +211,7 @@ fun ProvidersScreen(brain: Brain, back: () -> Unit) {
                 }
             }
 
-            val others = brain.integrations.filter { it.id != GO && it.id != ZEN && it.id != CLAUDE }
+            val others = brain.integrations.filter { it.id != GO && it.id != ZEN && it.id != CLAUDE && it.id !in brain.customProviders }
             val mine = others.filter { it.connected }
             if (mine.isNotEmpty()) {
                 item { Section(tr("Подключённые", "Connected")) }
@@ -216,7 +224,7 @@ fun ProvidersScreen(brain: Brain, back: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
             }
             val q = query.trim().lowercase()
-            val rest = others.filter { !it.connected && (it.id in brain.customProviders || it.key || it.oauth.isNotEmpty()) &&
+            val rest = others.filter { !it.connected && (it.key || it.oauth.isNotEmpty()) &&
                 (q.isEmpty() || it.name.lowercase().contains(q) || it.id.contains(q)) }
             items(rest, key = { "a:" + it.id }) { p -> Line(brain, p) }
             item {
@@ -227,55 +235,235 @@ fun ProvidersScreen(brain: Brain, back: () -> Unit) {
             }
         }
     }
-    if (adding) AddProviderDialog(brain) { adding = false }
+    if (adding) AddOrEditProviderDialog(brain) { adding = false }
 }
 
 @Composable
-private fun AddProviderDialog(brain: Brain, close: () -> Unit) {
-    var id by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("https://") }
-    var key by remember { mutableStateOf("") }
-    var model by remember { mutableStateOf("") }
-    var modelName by remember { mutableStateOf("") }
-    val extraModels = remember { mutableStateListOf<Pair<String, String>>() }
+private fun AddOrEditProviderDialog(
+    brain: Brain,
+    initial: CustomProviderData? = null,
+    close: (savedId: String?) -> Unit,
+) {
+    var id by remember { mutableStateOf(initial?.id ?: "") }
+    var name by remember { mutableStateOf(initial?.name ?: "") }
+    var url by remember { mutableStateOf(initial?.baseURL ?: "https://") }
+    var key by remember { mutableStateOf(initial?.apiKey ?: "") }
+    val modelsList = remember {
+        mutableStateListOf<CustomModelConfig>().apply {
+            if (initial?.models?.isNotEmpty() == true) addAll(initial.models)
+            else add(CustomModelConfig("", ""))
+        }
+    }
+    var expandedIndex by remember { mutableStateOf<Int?>(null) }
     var working by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    AlertDialog(onDismissRequest = { if (!working) close() }, title = { Text(tr("Свой провайдер", "Custom provider")) },
-        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(tr("Любой сервис с OpenAI-совместимым API. Например LM Studio, Ollama, OpenRouter или прокси.",
-                "Any service with an OpenAI-compatible API, such as LM Studio, Ollama, OpenRouter or a proxy."),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedTextField(id, { id = it.trim() }, label = { Text("ID") }, singleLine = true)
-            OutlinedTextField(name, { name = it }, label = { Text(tr("Название", "Name")) }, singleLine = true)
-            OutlinedTextField(url, { url = it.trim() }, label = { Text(tr("Базовый URL", "Base URL")) }, singleLine = true,
-                placeholder = { Text("https://host/v1") })
-            KeyField(key, { key = it }, tr("API-ключ", "API key"))
-            OutlinedTextField(model, { model = it.trim() }, label = { Text(tr("ID модели", "Model ID")) }, singleLine = true)
-            OutlinedTextField(modelName, { modelName = it }, label = { Text(tr("Имя модели", "Model name")) }, singleLine = true)
-            for ((index, pair) in extraModels.toList().withIndex()) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        OutlinedTextField(pair.first, { extraModels[index] = it.trim() to pair.second },
-                            label = { Text(tr("ID модели", "Model ID")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(pair.second, { extraModels[index] = pair.first to it },
-                            label = { Text(tr("Имя модели", "Model name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+
+    fun save() {
+        val activeModels = modelsList.filter { it.id.isNotBlank() }
+        if (activeModels.any { it.context <= 0 || it.output <= 0 }) {
+            problem = tr("Укажите размер контекста и вывода у всех моделей", "Enter context and output size for all models")
+            return
+        }
+        working = true
+        problem = null
+        scope.launch {
+            try {
+                brain.saveCustomProvider(
+                    id = id,
+                    name = name,
+                    baseURL = url,
+                    key = key,
+                    models = activeModels,
+                    oldId = initial?.id
+                )
+                close(id)
+            } catch (e: Exception) {
+                problem = e.message ?: e.toString()
+            } finally {
+                working = false
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { if (!working) close(null) },
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize().statusBarsPadding(),
+            color = MaterialTheme.colorScheme.surface
+        ) {
+            Page(
+                title = if (initial != null) tr("Редактировать провайдера", "Edit provider") else tr("Свой провайдер", "Custom provider"),
+                back = { if (!working) close(null) },
+                actions = {
+                    if (working) {
+                        CircularProgressIndicator(Modifier.padding(end = 16.dp).size(22.dp), strokeWidth = 2.dp)
+                    } else {
+                        TextButton(
+                            onClick = ::save,
+                            enabled = id.isNotBlank() && modelsList.any { it.id.isNotBlank() }
+                        ) {
+                            Text(if (initial != null) tr("Сохранить", "Save") else tr("Добавить", "Add"))
+                        }
                     }
-                    IconButton({ extraModels.removeAt(index) }) { Icon(Icons.Outlined.Close, tr("Убрать модель", "Remove model")) }
+                }
+            ) { mod ->
+                Column(
+                    mod.verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        tr("Любой сервис с OpenAI-совместимым API. Например LM Studio, Ollama, OpenRouter или прокси.",
+                            "Any service with an OpenAI-compatible API, such as LM Studio, Ollama, OpenRouter or a proxy."),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(id, { id = it.trim() }, label = { Text("ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(name, { name = it }, label = { Text(tr("Название", "Name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        url, { url = it.trim() }, label = { Text(tr("Базовый URL", "Base URL")) }, singleLine = true,
+                        placeholder = { Text("https://host/v1") }, modifier = Modifier.fillMaxWidth()
+                    )
+                    KeyField(key, { key = it }, tr("API-ключ", "API key"))
+
+                    Text(tr("Модели", "Models"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 8.dp))
+
+                    for ((index, m) in modelsList.toList().withIndex()) {
+                        val expanded = expandedIndex == index
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        tr("Модель ${index + 1}", "Model ${index + 1}"),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = { expandedIndex = if (expanded) null else index }) {
+                                        Icon(Icons.Outlined.Settings, tr("Настройки модели", "Model settings"))
+                                    }
+                                    if (modelsList.size > 1) {
+                                        IconButton(onClick = {
+                                            modelsList.removeAt(index)
+                                            expandedIndex = when {
+                                                expandedIndex == index -> null
+                                                expandedIndex != null && expandedIndex!! > index -> expandedIndex!! - 1
+                                                else -> expandedIndex
+                                            }
+                                        }) {
+                                            Icon(Icons.Outlined.Close, tr("Убрать модель", "Remove model"))
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    m.id,
+                                    { modelsList[index] = modelsList[index].copy(id = it.trim()) },
+                                    label = { Text(tr("ID модели", "Model ID")) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    m.name,
+                                    { modelsList[index] = modelsList[index].copy(name = it) },
+                                    label = { Text(tr("Имя модели", "Model name")) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                val summary = listOfNotNull(
+                                    contextLabel(m.context),
+                                    if (m.output > 0) "${m.output / 1024}k out" else null,
+                                    if (m.images) tr("фото", "vision") else null
+                                ).joinToString(" · ")
+                                Text(
+                                    summary.ifEmpty { tr("Параметры модели", "Model settings") },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { expandedIndex = if (expanded) null else index }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
+                                AnimatedVisibility(expanded) {
+                                    Column(
+                                        Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            if (m.context > 0) m.context.toString() else "",
+                                            { raw ->
+                                                val digits = raw.filter(Char::isDigit)
+                                                modelsList[index] = modelsList[index].copy(context = digits.toLongOrNull() ?: 0L)
+                                            },
+                                            label = { Text(tr("Размер контекстного окна", "Context window size")) },
+                                            placeholder = { Text("131072") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        OutlinedTextField(
+                                            if (m.output > 0) m.output.toString() else "",
+                                            { raw ->
+                                                val digits = raw.filter(Char::isDigit)
+                                                modelsList[index] = modelsList[index].copy(output = digits.toLongOrNull() ?: 0L)
+                                            },
+                                            label = { Text(tr("Максимум вывода токенов", "Max output tokens")) },
+                                            placeholder = { Text("8192") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Row(
+                                            Modifier.fillMaxWidth().clickable {
+                                                modelsList[index] = modelsList[index].copy(images = !m.images)
+                                            }.padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Switch(
+                                                checked = m.images,
+                                                onCheckedChange = { checked -> modelsList[index] = modelsList[index].copy(images = checked) }
+                                            )
+                                            Spacer(Modifier.size(12.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(tr("Просмотр фото", "Can view photos"), style = MaterialTheme.typography.bodyLarge)
+                                                Text(
+                                                    tr("Входной контекст: фото и изображения", "Input context: photos and images"),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(onClick = { modelsList.add(CustomModelConfig("", "")) }) {
+                        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+                        Text(tr("Ещё модель", "Another model"), Modifier.padding(start = 6.dp))
+                    }
+
+                    problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    Spacer(Modifier.height(24.dp))
                 }
             }
-            TextButton({ extraModels.add("" to "") }) { Icon(Icons.Outlined.Add, null); Text(tr("Ещё модель", "Another model"), Modifier.padding(start = 6.dp)) }
-            problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        } }, confirmButton = { TextButton({ working = true; scope.launch {
-            try {
-                brain.addProvider(id, name, url, key,
-                    (listOf(model to modelName) + extraModels.filter { it.first.isNotBlank() }).filter { it.first.isNotBlank() })
-                brain.loadProviders(allModels = true)
-                close()
-            } catch (e: Exception) { problem = e.message } finally { working = false }
-        } }, enabled = !working && id.isNotBlank() && model.isNotBlank()) { Text(tr("Добавить", "Add")) } },
-        dismissButton = { TextButton(close, enabled = !working) { Text(tr("Отмена", "Cancel")) } })
+        }
+    }
 }
 
 @Composable
@@ -321,6 +509,8 @@ fun ProviderScreen(brain: Brain, id: String, back: () -> Unit) {
     var key by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
+    var editingCustom by remember { mutableStateOf<CustomProviderData?>(null) }
+    var confirmingDelete by remember { mutableStateOf(false) }
     /** A sign-in under way: its attempt from opencode. */
     var attempt by remember { mutableStateOf<JSONObject?>(null) }
     var code by remember { mutableStateOf("") }
@@ -347,7 +537,16 @@ fun ProviderScreen(brain: Brain, id: String, back: () -> Unit) {
         }
     }
 
-    Page(when (id) { ZEN -> "OpenCode Zen"; CLAUDE -> "Claude"; else -> p.name }, back) { mod ->
+    Page(when (id) { ZEN -> "OpenCode Zen"; CLAUDE -> "Claude"; else -> p.name }, back, actions = {
+        if (id in brain.customProviders) {
+            IconButton({ run { editingCustom = brain.getCustomProvider(id) } }, enabled = !working) {
+                Icon(Icons.Outlined.Edit, tr("Редактировать", "Edit"))
+            }
+            IconButton({ confirmingDelete = true }, enabled = !working) {
+                Icon(Icons.Outlined.Delete, tr("Удалить", "Delete"), tint = MaterialTheme.colorScheme.error)
+            }
+        }
+    }) { mod ->
         Column(mod.verticalScroll(rememberScrollState()).navigationBarsPadding().imePadding().padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             blurb(id)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -416,16 +615,47 @@ fun ProviderScreen(brain: Brain, id: String, back: () -> Unit) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f).padding(vertical = 2.dp)) {
                                 Text(m.name, style = MaterialTheme.typography.bodyLarge)
-                                Text(listOfNotNull(m.id, contextLabel(m.context)).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+                                val details = listOfNotNull(
+                                    m.id,
+                                    contextLabel(m.context),
+                                    if (m.images) tr("фото", "vision") else null
+                                )
+                                Text(details.joinToString(" · "), style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Switch(m.enabled, { on -> brain.toggleModel(id, m.id, on) })
+                            Switch(m.enabled, { on -> brain.toggleModel(id, m.id, on) }, enabled = id !in brain.disabledProviders)
                         }
                     }
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    editingCustom?.let { data ->
+        AddOrEditProviderDialog(brain, initial = data) { newId ->
+            editingCustom = null
+            if (newId != null && newId != id) {
+                val idx = brain.screens.lastIndexOf("provider:$id")
+                if (idx >= 0) brain.screens[idx] = "provider:$newId"
+            }
+        }
+    }
+
+    if (confirmingDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmingDelete = false },
+            title = { Text(tr("Удалить провайдера?", "Delete provider?")) },
+            text = { Text(tr("Удалить провайдера «${p.name}» ($id) и все его модели?", "Delete provider '${p.name}' ($id) and all its models?")) },
+            confirmButton = {
+                TextButton({
+                    confirmingDelete = false
+                    back()
+                    brain.removeProvider(id)
+                }) { Text(tr("Удалить", "Delete"), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton({ confirmingDelete = false }) { Text(tr("Отмена", "Cancel")) } }
+        )
     }
 
     attempt?.let { a ->

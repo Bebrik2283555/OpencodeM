@@ -26,7 +26,7 @@ fun AgentsScreen(brain: Brain, back: () -> Unit) {
     val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { runCatching { brain.loadAgents(); brain.loadProviders(true) }.onFailure { error = it.message } }
+    LaunchedEffect(Unit) { runCatching { brain.loadAgents(); brain.loadProviders() }.onFailure { error = it.message } }
     Page(tr("Агенты", "Agents"), back, actions = {
         IconButton({ editing = JSONObject() }) { Icon(Icons.Outlined.Add, tr("Добавить", "Add")) }
     }) { mod ->
@@ -104,8 +104,13 @@ fun ModelField(brain: Brain, value: String, onValue: (String) -> Unit) {
 fun TasksScreen(brain: Brain, back: () -> Unit) {
     val root = brain.rootSession(brain.open)
     Page(tr("Задачи и субагенты", "Tasks and subagents"), back) { mod ->
-        LazyColumn(mod.navigationBarsPadding()) {
-            items(brain.sessions.filter { brain.rootSession(it.id) == root || brain.busy[it.id] == true }, key = { it.id }) { s ->
+        val tasks = brain.sessions.filter { (root != null && brain.rootSession(it.id) == root && it.parent != null) || brain.busy[it.id] == true }
+        if (tasks.isEmpty()) {
+            Box(mod.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                Text(tr("Пока здесь пусто", "Nothing here yet"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else LazyColumn(mod.navigationBarsPadding()) {
+            items(tasks, key = { it.id }) { s ->
                 ListItem(headlineContent = { Text(s.title.ifBlank { s.agent ?: s.id }) },
                     supportingContent = { Text(listOfNotNull(s.agent, s.model,
                         if (brain.asks.any { it.session == s.id } || brain.forms.any { it.str("sessionID") == s.id }) tr("Ждёт ответа", "Needs reply")

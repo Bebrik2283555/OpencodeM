@@ -4,6 +4,22 @@ import org.json.JSONObject
 
 /** What opencode's API returns, cut down to what the screens show. */
 
+data class CustomModelConfig(
+    val id: String,
+    val name: String,
+    val context: Long = 131072L,
+    val output: Long = 8192L,
+    val images: Boolean = false,
+)
+
+data class CustomProviderData(
+    val id: String,
+    val name: String,
+    val baseURL: String,
+    val apiKey: String,
+    val models: List<CustomModelConfig>,
+)
+
 data class Model(
     val id: String,
     val provider: String,
@@ -79,6 +95,7 @@ class Session(
     val directory: String?,
     val agent: String?,
     val parent: String? = null,
+    val revertMessage: String? = null,
 ) {
     companion object {
         fun from(o: JSONObject): Session {
@@ -96,6 +113,7 @@ class Session(
                 directory = o.optJSONObject("location")?.str("directory"),
                 agent = o.str("agent"),
                 parent = o.str("parentID"),
+                revertMessage = o.optJSONObject("revert")?.str("messageID"),
             )
         }
     }
@@ -168,7 +186,8 @@ class Message(
                         cost = cost,
                         done = o.optJSONObject("time")?.has("completed") == true)
                 }
-                "compaction" -> Message(id, "compaction", text = o.optJSONObject("summary")?.str("text") ?: o.str("summary") ?: "", done = true)
+                "compaction" -> Message(id, "compaction", text = o.optJSONObject("summary")?.str("text") ?: o.str("summary") ?: "",
+                    done = o.str("status") == null || o.str("status") == "completed", error = error(o.optJSONObject("error")))
                 "idle" -> Message(id, "idle", outcome = o.str("outcome"), error = error(o.optJSONObject("error")))
                 "shell" -> Message(id, "assistant", parts = listOf(Part.Tool("shell", if (o.str("status") == "running") "running" else "completed",
                     jsonOf("command" to o.str("command")), o.optJSONObject("output")?.str("output").orEmpty(), error(o.optJSONObject("error")))))

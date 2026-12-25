@@ -15,8 +15,8 @@ android {
         applicationId = "com.opencode"
         minSdk = 28
         targetSdk = 35
-        versionCode = 31
-        versionName = "1.0"
+        versionCode = 43
+        versionName = "1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -30,6 +30,9 @@ android {
         }
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
